@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
@@ -27,6 +28,8 @@ import asset_export_excel
 import config
 import disk_audit
 import models
+import monitor_channels
+import monitoring
 import paramiko
 import report_excel
 import report_pdf
@@ -37,6 +40,19 @@ from config import load_aes_key
 from crypto_utils import aes_gcm_decrypt, aes_gcm_encrypt
 from inspection import compact_uptime, connect_ssh, inspect_server, parse_cpu, parse_disk, parse_disks, parse_mem, parse_proc_cpu, parse_private_key, sanitize_curl_command
 from report_utils import build_abnormal_lines, build_disk_change_lines, build_report_filename
+
+
+def seed_login_session(client, username):
+    user = models.get_user(username)
+    token = app.secrets.token_urlsafe(32)
+    if not models.replace_login_session(user, token):
+        raise AssertionError(f"Could not create test session for {username}")
+    with client.session_transaction() as session:
+        session.clear()
+        session["username"] = username
+        session["role"] = user["role"]
+        session["login_token"] = token
+        session["csrf_token"] = "test-csrf-token"
 
 
 DISK_SECTIONS = {
@@ -336,11 +352,9 @@ class InspectionTaskThresholdTests(unittest.TestCase):
         self.old_path = models.SQLITE_PATH
         models.SQLITE_PATH = os.path.join(self.temp_dir.name, "thresholds.db")
         models.init_db()
+        app.init_default_admin()
         self.client = app.app.test_client()
-        with self.client.session_transaction() as session:
-            session["username"] = "admin"
-            session["role"] = "admin"
-            session["csrf_token"] = "test-csrf-token"
+        seed_login_session(self.client, "admin")
 
     def tearDown(self):
         models.SQLITE_PATH = self.old_path
@@ -496,10 +510,7 @@ class DurableQueueTests(unittest.TestCase):
 class SecurityTests(unittest.TestCase):
     def setUp(self):
         self.client = app.app.test_client()
-        with self.client.session_transaction() as session:
-            session["username"] = "admin"
-            session["role"] = "admin"
-            session["csrf_token"] = "test-csrf-token"
+        seed_login_session(self.client, "admin")
 
     def test_password_hash_is_salted_and_legacy_hash_still_verifies(self):
         first = app.hash_password("Admin123")
@@ -841,10 +852,7 @@ class ServerCredentialRevealTests(unittest.TestCase):
         self.key_server_id = by_ip["10.0.2.12"]
         app._reveal_failures.clear()
         self.client = app.app.test_client()
-        with self.client.session_transaction() as session:
-            session["username"] = "operator"
-            session["role"] = "operator"
-            session["csrf_token"] = "test-csrf-token"
+        seed_login_session(self.client, "operator")
 
     def tearDown(self):
         app._reveal_failures.clear()
@@ -931,11 +939,8 @@ class ServiceInfoTests(unittest.TestCase):
         models.SQLITE_PATH = self.old_path
         self.temp_dir.cleanup()
 
-    def login_as(self, username, role=None):
-        with self.client.session_transaction() as session:
-            session["username"] = username
-            session["role"] = role or ("viewer" if username == "viewer" else "admin")
-            session["csrf_token"] = "test-csrf-token"
+    def login_as(self, username):
+        seed_login_session(self.client, username)
 
     def mutate(self, path, payload=None, method="POST"):
         return self.client.open(
@@ -1463,11 +1468,9 @@ class ServerHardwareSnapshotTests(unittest.TestCase):
         servers_by_ip = {row["ip"]: row["id"] for row in models.list_servers()}
         self.server_id = servers_by_ip["10.1.0.11"]
         self.other_server_id = servers_by_ip["10.1.0.12"]
+        app.init_default_admin()
         self.client = app.app.test_client()
-        with self.client.session_transaction() as session:
-            session["username"] = "admin"
-            session["role"] = "admin"
-            session["csrf_token"] = "test-csrf-token"
+        seed_login_session(self.client, "admin")
 
     def tearDown(self):
         models.SQLITE_PATH = self.old_path
@@ -1676,8 +1679,8 @@ class ServerHardwareSnapshotTests(unittest.TestCase):
     def test_refresh_requires_csrf_and_operator_role(self):
         response = self.client.post(f"/api/servers/{self.server_id}/details/refresh")
         self.assertEqual(response.status_code, 403)
-        with self.client.session_transaction() as session:
-            session["role"] = "viewer"
+        user = models.get_user("admin")
+        models.update_user(user["id"], role="viewer")
         response = self.client.post(
             f"/api/servers/{self.server_id}/details/refresh",
             headers={"X-CSRFToken": "test-csrf-token"},
@@ -2067,11 +2070,9 @@ class ResourceConfigurationAuditTests(unittest.TestCase):
         models.init_db()
         models.add_server("10.1.0.21", 22, "root", "encrypted", name="资源基线测试机")
         self.server_id = models.list_servers()[0]["id"]
+        app.init_default_admin()
         self.client = app.app.test_client()
-        with self.client.session_transaction() as session:
-            session["username"] = "admin"
-            session["role"] = "admin"
-            session["csrf_token"] = "test-csrf-token"
+        seed_login_session(self.client, "admin")
 
     def tearDown(self):
         models.SQLITE_PATH = self.old_path
@@ -2709,12 +2710,7 @@ class AiTestBase(unittest.TestCase):
         return service_id
 
     def login(self, username):
-        with self.client.session_transaction() as session:
-            session["username"] = username
-            session["role"] = self.ROLES.get(username, "viewer")
-            session["csrf_token"] = "test-csrf-token"
-            session["login_at"] = time.time()
-            session["last_activity_at"] = time.time()
+        seed_login_session(self.client, username)
 
     def mutate(self, path, payload=None, method="POST", csrf="test-csrf-token"):
         headers = {} if csrf is None else {"X-CSRFToken": csrf}
@@ -4304,21 +4300,23 @@ class AiSecurityTests(AiTestBase):
         models.init_db()
         models.init_db()
         names = self.table_names()
-        self.assertTrue({"ai_providers", "ai_conversations", "ai_messages", "ai_actions",
-                         "ai_insights"} <= names)
+        ai_tables = (
+            "ai_knowledge_contexts", "ai_knowledge_index", "ai_knowledge_documents",
+            "ai_actions", "ai_messages", "ai_conversations", "ai_providers", "ai_insights",
+        )
+        self.assertTrue(set(ai_tables) <= names)
         self.assertEqual(models.get_ai_provider(self.provider_id)["name"], "测试模型")
 
         # 模拟"老库补建表"：删掉 AI 表后 init_db() 必须补回来，且既有表数据不受影响
         models.record_audit("admin", "legacy_marker", result="ok", detail="老数据")
         conn = models.get_conn()
-        for table in ("ai_actions", "ai_messages", "ai_conversations", "ai_providers",
-                      "ai_insights"):
+        for table in ai_tables:
             conn.execute(f"DROP TABLE IF EXISTS {table}")
         conn.commit()
         conn.close()
         models.init_db()
         names = self.table_names()
-        self.assertIn("ai_messages", names)
+        self.assertTrue(set(ai_tables) <= names)
         self.assertIn("legacy_marker",
                       [row["action"] for row in models.list_audit_logs(20)])
 
@@ -5374,6 +5372,81 @@ class AccountRevocationSecurityTests(AiTestBase):
         self.assertEqual(self.client.get('/api/servers').status_code, 401)
 
 
+class SingleLoginTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        db = patch.object(models, "SQLITE_PATH", os.path.join(temp_dir.name, "login.db"))
+        db.start()
+        self.addCleanup(db.stop)
+        models.init_db()
+        password = app.hash_password("Admin123")
+        models.add_user("admin", password, role="admin")
+        models.add_user("viewer", password, role="viewer")
+
+    def sign_in(self, client, username="admin", password="Admin123"):
+        with patch.object(app, "generate_captcha", return_value="AB12"):
+            with client.get("/api/captcha") as captcha:
+                self.assertEqual(captcha.status_code, 200)
+        return client.post("/api/login", json={
+            "username": username, "password": password, "captcha": "AB12",
+        }).get_json()
+
+    def test_new_login_replaces_old_browser_and_logout_only_revokes_current_session(self):
+        first = app.app.test_client()
+        second = app.app.test_client()
+        viewer = app.app.test_client()
+        self.assertTrue(self.sign_in(first)["success"])
+        self.assertTrue(self.sign_in(viewer, "viewer")["success"])
+        self.assertFalse(self.sign_in(second, password="invalid")["success"])
+        self.assertEqual(first.get("/api/servers").status_code, 200)
+        with first.session_transaction() as session:
+            old_csrf = session["csrf_token"]
+        self.assertTrue(self.sign_in(second)["success"])
+        old_logout = first.post("/api/logout", headers={"X-CSRFToken": old_csrf})
+        self.assertEqual(old_logout.status_code, 401)
+        self.assertEqual(old_logout.headers["X-Login-Required"], "replaced")
+        self.assertEqual(second.get("/api/servers").status_code, 200)
+        self.assertEqual(viewer.get("/profile").status_code, 200)
+        with second.session_transaction() as session:
+            csrf = session["csrf_token"]
+        cookie_name = app.app.config["SESSION_COOKIE_NAME"]
+        cookie = second.get_cookie(cookie_name)
+        self.assertTrue(second.post("/api/logout", headers={"X-CSRFToken": csrf}).get_json()["success"])
+        second.set_cookie(cookie_name, cookie.value)
+        self.assertEqual(second.get("/api/servers").status_code, 401)
+
+    def test_replaced_page_redirects_and_pre_upgrade_cookie_is_rejected(self):
+        first = app.app.test_client()
+        second = app.app.test_client()
+        self.assertTrue(self.sign_in(first)["success"])
+        self.assertTrue(self.sign_in(second)["success"])
+        response = first.get("/profile", follow_redirects=True)
+        self.assertEqual(response.request.path, "/login")
+        self.assertIn("账号已在其他浏览器或设备登录", response.get_data(as_text=True))
+        with first.session_transaction() as session:
+            session["username"] = "admin"
+            session["role"] = "admin"
+        self.assertEqual(first.get("/api/servers").status_code, 401)
+
+    def test_concurrent_logins_leave_one_valid_session(self):
+        clients = [app.app.test_client(), app.app.test_client()]
+        barrier = threading.Barrier(len(clients))
+
+        def sign_in(client):
+            self.assertEqual(client.get("/api/captcha").status_code, 200)
+            barrier.wait(timeout=5)
+            return client.post("/api/login", json={
+                "username": "admin", "password": "Admin123", "captcha": "AB12",
+            }).get_json()
+
+        with patch.object(app, "generate_captcha", return_value="AB12"):
+            with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+                self.assertTrue(all(result["success"] for result in pool.map(sign_in, clients)))
+        statuses = sorted(client.get("/api/servers").status_code for client in clients)
+        self.assertEqual(statuses, [200, 401])
+
+
 class WholeSystemPageSmokeTests(AiTestBase):
     def test_all_static_get_routes_render_without_server_errors(self):
         routes = sorted({rule.rule for rule in app.app.url_map.iter_rules()
@@ -5393,6 +5466,718 @@ class WholeSystemPageSmokeTests(AiTestBase):
             with self.subTest(role='anonymous', path=path):
                 response = self.client.get(path)
                 self.assertIn(response.status_code, [301, 302, 401, 403, 404])
+
+
+class MonitoringTests(AiTestBase):
+    def setUp(self):
+        super().setUp()
+        self.server_id = models.add_server("127.0.0.1", 22, "ops", "", name="监控测试主机")
+        with monitoring.db(write=True) as conn:
+            self.service_id = conn.execute("""INSERT INTO service_infos
+                (name,server_id,restart_command,created_at,updated_at)
+                VALUES ('测试服务',?,'systemctl restart sample.service','2026-01-01','2026-01-01')""",
+                (self.server_id,)).lastrowid
+        self.form = {"asset_id": str(self.service_id), "protocol": "http", "port": "8080",
+                     "path": "/health", "interval": "10", "failures": "2", "recovery": "2",
+                     "ai": "on", "notify": "on"}
+        self.headers = {"X-CSRFToken": "test-csrf-token"}
+
+    def report(self, ok, detail):
+        check = monitoring.read_checks("service")[0]
+        monitoring.record_probe(check, (ok, detail, "测试服务"))
+
+    def test_home_shows_only_authorized_pending_work_and_links_to_the_queue(self):
+        monitoring.save_check("service", {**self.form, "failures": "1"})
+        self.report(False, "HTTP 503")
+        with patch.object(monitoring, "collect_evidence", return_value={}):
+            monitoring.tick_incidents(None, "queued")
+        monitoring.save_check("service", {**self.form, "path": "/unready", "failures": "1"})
+        queued = monitoring.read_checks("service")[0]
+        monitoring.record_probe(queued, (False, "HTTP 502", "仍在排队的故障"))
+        with monitoring.db(write=True) as conn:
+            conn.executemany("""INSERT INTO resource_change_events(server_id,fingerprint,baseline_payload,
+                observed_payload,change_detail,status,first_seen_at,last_seen_at)
+                VALUES (?,?,'{}','{}','[]',?,'2026-12-09','2026-12-09')""",
+                             [(self.server_id, state, state) for state in
+                              ("pending", "recovered_pending", "confirmed_abnormal", "resolved")])
+        home = self.client.get("/").get_data(as_text=True)
+        self.assertIn('data-task-count="monitor" aria-live="polite">1', home)
+        self.assertIn('data-task-count="resource" aria-live="polite">3', home)
+        self.assertIn('href="/ai/monitor-incidents?state=pending"', home)
+        self.assertIn('href="/resource-changes#resourcePendingSection"', home)
+        self.assertNotIn("feature-card-link", home)
+        self.assertRegex(home, r'<main>\s*<div class="page-header">\s*<h1 class="page-title">灵兔洞察系统</h1>')
+        self.assertIn("<title>灵兔洞察系统</title>", home)
+        self.assertIn('<h1 class="page-title">灵兔洞察系统</h1>', home)
+        self.assertRegex(home, r'<p class="home-tagline">(?:一万年太久，只争朝夕！|星星之火，可以燎原！|从群众中来，到群众中去！|虚心使人进步，骄傲使人落后！|不管风吹浪打，胜似闲庭信步！)</p>')
+        self.assertNotIn("进入巡检", home)
+        self.assertNotIn("全景感知", home)
+        self.assertIn('id="homeRabbitTitle">灵兔简报</h2>', home)
+        self.assertIn('<strong class="home-rabbit-pending-total"><span data-rabbit-pending-count>4</span> 项待处理</strong>', home)
+        self.assertNotIn('查看待办', home)
+        self.assertLess(home.index('id="homeRabbitTitle"'), home.index('class="home-rabbit-stage"'))
+        self.assertLess(home.index('class="page-header"'), home.index('class="home-rabbit-stage"'))
+        self.assertLess(home.index('class="home-rabbit-stage"'), home.index('class="home-bottom"'))
+        self.assertLess(home.index('class="home-bottom"'), home.index('id="homeTasksTitle"'))
+        self.assertLess(home.index('id="homeTasksTitle"'), home.index('class="home-tagline"'))
+        orbit_links = re.findall(r'<li style="--orbit-phase: ([\d.]+)"><a href="([^"]+)">', home)
+        self.assertEqual([path for _, path in orbit_links], [
+            '/dashboard/data-center', '/servers', '/reports', '/ai/insights',
+            '/ai/chat', '/ai/knowledge', '/resource-changes', '/services',
+        ])
+        self.assertEqual([float(phase) for phase, _ in orbit_links], [index / 8 for index in range(8)])
+        self.assertNotIn("monitorPending", home)
+        self.assertEqual(self.client.get("/api/home/tasks").json, {"monitor": 1, "resource": 3})
+        pending = self.client.get("/ai/monitor-incidents?state=pending").get_data(as_text=True)
+        self.assertIn("测试服务", pending)
+        self.assertNotIn("仍在排队的故障", pending)
+        self.assertIn("仍在排队的故障", self.client.get("/ai/monitor-incidents").get_data(as_text=True))
+        with patch.object(app, "home_task_counts", return_value={"monitor": 0, "resource": 0}):
+            empty_home = self.client.get("/").get_data(as_text=True)
+        self.assertIn('data-rabbit-pending hidden', empty_home)
+        self.assertIn('data-rabbit-empty>目前没有待处理事项', empty_home)
+        self.login("operator")
+        restricted_home = self.client.get("/").get_data(as_text=True)
+        restricted_links = re.findall(r'<li style="--orbit-phase: ([\d.]+)"><a href="([^"]+)">', restricted_home)
+        self.assertEqual([path for _, path in restricted_links], [
+            '/dashboard/data-center', '/servers', '/ai/knowledge', '/services',
+        ])
+        self.assertEqual([float(phase) for phase, _ in restricted_links], [index / 4 for index in range(4)])
+        self.assertNotIn('data-task-count', restricted_home)
+        self.assertNotIn('href="#homeTasksTitle"', restricted_home)
+        self.assertEqual(self.client.get("/api/home/tasks").json, {})
+
+    def test_incident_chat_prefills_a_new_draft_without_sending_or_copying_manual_notes(self):
+        monitoring.save_check("service", self.form)
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        with monitoring.db(write=True) as conn:
+            conn.execute("UPDATE monitor_incidents SET diagnosis=? WHERE id=1",
+                         (json.dumps({"analysis": "检查 127.0.0.1 <unit>", "plan": "核对依赖"}),))
+            monitoring.add_event(conn, 1, "人工补录", "仅供留档的内部备注")
+        self.assertIn("到 AI 会话处理", self.client.get("/ai/monitor-incidents/1").get_data(as_text=True))
+        with patch.object(config, "AI_MASK_IP", True), patch.object(ai_service, "start_chat") as send:
+            response = self.client.get("/ai/chat?incident=1")
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        self.assertIn('data-monitor-incident="1"', page)
+        self.assertIn("最新报错：HTTP 503", page)
+        self.assertIn("检查 [IP 已隐藏] &lt;unit&gt;", page)
+        self.assertNotIn("仅供留档的内部备注", page)
+        self.assertEqual(models.list_ai_conversations("admin"), [])
+        send.assert_not_called()
+        self.assertEqual(self.client.get("/ai/chat?incident=999").status_code, 404)
+        self.login("operator")
+        self.assertEqual(self.client.get("/ai/chat?incident=1").status_code, 403)
+
+    def test_admin_routes_require_csrf_and_read_permissions(self):
+        self.assertEqual(self.client.get("/monitor/servers").status_code, 200)
+        self.assertEqual(self.client.get("/monitor/services").status_code, 200)
+        self.assertEqual(self.client.post("/api/monitor/services", data=self.form).status_code, 403)
+        self.assertEqual(self.client.post("/api/monitor/services", data=self.form, headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.post("/api/monitor/services", data=self.form, headers=self.headers).status_code, 409)
+        self.login("operator")
+        self.assertEqual(self.client.get("/api/monitor/pending").status_code, 403)
+        self.assertEqual(self.client.get("/ai/monitor-incidents").status_code, 403)
+
+    def test_service_probe_uses_asset_host_and_observes_http_status(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(204 if self.path == "/health" else 503)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                monitoring.save_check("service", {**self.form, "port": str(server.server_port)})
+                check = monitoring.read_checks("service")[0]
+                result = monitoring.probe(check, None)
+                self.assertTrue(result.ok)
+                self.assertRegex(result.detail, r"^HTTP 204 · [\d.]+ ms$")
+                self.assertEqual(result.target, "测试服务")
+                result = monitoring.probe({**check, "path": "/unhealthy"}, None)
+                self.assertFalse(result.ok)
+                self.assertIn("HTTP 503 · 预期 200–299", result.detail)
+                self.assertFalse(result.threshold_alert)
+                with patch.object(monitoring.time, "monotonic", side_effect=[10, 10.5]):
+                    result = monitoring.probe({**check, "threshold": 500}, None)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.threshold_alert)
+                self.assertIn("500 ms", result.detail)
+                accepted = {**check, "path": "/unhealthy", "status_min": 503, "status_max": 503}
+                self.assertTrue(monitoring.probe(accepted, None).ok)
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_resource_thresholds_validate_and_sample_each_independent_item(self):
+        form = {**self.form, "asset_id": str(self.server_id), "resource_threshold": "80", "ai": ""}
+        with self.assertRaisesRegex(ValueError, "使用率阈值"):
+            monitoring.save_check("server", {**form, "protocol": "cpu", "resource_threshold": "NaN"})
+        data = {
+            "cpu": "cpu 100 0 0 100\ncpu 190 0 0 110\n",
+            "memory": "MemTotal: 1000 kB\nMemAvailable: 200 kB\n",
+            "disk": "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 100 81 19 81% /data\n",
+        }
+        for protocol in data:
+            monitoring.save_check("server", {**form, "protocol": protocol, "disk_path": "/data"})
+        for check in monitoring.read_checks("server"):
+            with patch.object(monitoring, "ssh_session"), patch.object(
+                    monitoring, "remote_command", return_value=(0, data[check["protocol"]])):
+                result = monitoring.probe(check, None)
+            self.assertTrue(result.threshold_alert)
+            monitoring.record_probe(check, result)
+            monitoring.record_probe(check, result)
+        self.assertEqual([row["state"] for row in monitoring.read_checks("server")], ["alert"] * 3)
+        page = self.client.get("/monitor/servers?view=snapshot&state=alert").get_data(as_text=True)
+        self.assertIn("磁盘使用率", page)
+        self.assertIn("/data", page)
+        self.assertIn("80 %", page)
+        self.assertEqual(page.count(f'data-monitor-server="{self.server_id}"'), 1)
+        self.assertIn("<code>127.0.0.1</code>", page)
+        self.assertNotIn('class="monitor-stats"', page)
+        self.assertIn("探测异常", page)
+        self.assertIn("当前状态下暂无服务器", self.client.get(
+            "/monitor/servers?state=healthy").get_data(as_text=True))
+
+    def test_standalone_monitor_configuration_pages(self):
+        server_page = self.client.get("/monitor/servers").get_data(as_text=True)
+        self.assertIn('href="/monitor/servers/rules"', server_page)
+        self.assertNotIn('name="cpu_threshold"', server_page)
+        config_page = self.client.get("/monitor/servers/rules/config").get_data(as_text=True)
+        for metric in ("cpu", "memory", "disk"):
+            self.assertIn(f'name="{metric}_threshold"', config_page)
+        self.assertIn('name="disk_path"', config_page)
+        service_page = self.client.get("/monitor/services/config").get_data(as_text=True)
+        self.assertIn('name="latency_threshold"', service_page)
+        self.assertIn('name="status_min"', service_page)
+        self.assertNotIn('name="cpu_threshold"', service_page)
+        self.login("operator")
+        self.assertEqual(self.client.get("/monitor/servers/rules/config").status_code, 403)
+
+    def test_threshold_rules_assign_servers_exclusively_and_apply_incident_severity(self):
+        second_id = models.add_server("127.0.0.2", 22, "ops", "", name="第二台测试服务器")
+        third_id = models.add_server("127.0.0.3", 22, "ops", "", name="第三台测试服务器")
+        form = {"name": "核心服务器", "severity": "critical", "cpu_threshold": "90", "disk_threshold": "95",
+                "disk_path": "/data", "interval": "30", "failures": "1", "recovery": "2", "notify": "on"}
+        url = "/api/monitor/servers/rules"
+        self.assertEqual(self.client.post(url, data={**form, "server_ids": [self.server_id, second_id]},
+                                          headers=self.headers).status_code, 200)
+        rules, owners = monitoring.read_resource_rules()
+        rule = rules[0]
+        self.assertEqual(owners, {(self.server_id, "critical"): rule["id"], (second_id, "critical"): rule["id"]})
+        self.assertEqual(len(monitoring.read_checks("server")), 4)
+        self.assertIn("核心服务器", self.client.get("/monitor/servers/rules").get_data(as_text=True))
+        page = self.client.get("/monitor/servers/rules/config").get_data(as_text=True)
+        self.assertIn('data-rule-levels="warning severe"', page)
+        self.assertIn("<code>127.0.0.2</code>", page)
+        self.assertIn("第三台测试服务器", page)
+        self.assertIn("<code>127.0.0.3</code>", page)
+        edit_path = f"/monitor/servers/rules/config?edit={rule['id']}"
+        edit_page = self.client.get(edit_path).get_data(as_text=True)
+        self.assertIn("第二台测试服务器", edit_page)
+        self.assertIn("<code>127.0.0.2</code>", edit_page)
+        rejected = self.client.post(url, data={**form, "name": "另一条紧急规则",
+                                               "server_ids": [second_id, third_id]}, headers=self.headers)
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("已加入其他紧急规则", rejected.json["message"])
+        self.assertEqual(monitoring.read_resource_rules()[1], owners)
+        check = next(row for row in monitoring.read_checks("server") if row["asset_id"] == self.server_id)
+        monitoring.record_probe(check, monitoring.ProbeResult(False, "资源阈值超限", "测试服务器", True))
+        with patch.object(monitoring, "collect_evidence", return_value={}), patch.object(
+                monitoring, "channels", return_value={"ops": ("https://example.com", "generic")}):
+            monitoring.tick_incidents(None, "queued")
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["severity"], "critical")
+        with monitoring.db() as conn:
+            self.assertIn("紧急", conn.execute("SELECT message FROM monitor_delivery").fetchone()["message"])
+        for level, name in (("warning", "警告规则"), ("severe", "严重规则")):
+            response = self.client.post(url, data={**form, "name": name, "severity": level,
+                                                   "server_ids": self.server_id}, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+        current = [row for row in monitoring.read_checks("server") if row["asset_id"] == self.server_id]
+        self.assertEqual(len(current), 6)
+        page = self.client.get("/monitor/servers?state=critical&rule_level=severe&q=127.0.0.1").get_data(as_text=True)
+        self.assertIn(f'data-monitor-server="{self.server_id}"', page)
+        self.assertNotIn(f'data-monitor-server="{second_id}"', page)
+        self.assertEqual(page.count('name="action" value="pause_server"'), 1)
+        self.assertNotIn('name="action" value="toggle"', page)
+        pause_form = {"action": "pause_server", "asset_id": self.server_id, "paused": "1"}
+        self.assertEqual(self.client.post("/api/monitor/servers", data=pause_form, headers=self.headers).status_code, 200)
+        paused = self.client.get("/monitor/servers?state=paused").get_data(as_text=True)
+        self.assertIn("恢复监控", paused)
+        self.assertTrue(all(not row["enabled"] for row in monitoring.read_checks("server") if row["asset_id"] == self.server_id))
+        self.assertEqual(self.client.post("/api/monitor/servers", data={**pause_form, "paused": "0"},
+                                          headers=self.headers).status_code, 200)
+        update = {**form, "rule_id": rule["id"], "revision": rule["revision"], "server_ids": self.server_id}
+        self.assertEqual(self.client.post(url, data=update, headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.post(url, data=update, headers=self.headers).status_code, 400)
+        free = self.client.get("/monitor/servers/rules/config").get_data(as_text=True)
+        self.assertIn("第二台测试服务器", free)
+        self.assertFalse(any(row["enabled"] for row in monitoring.read_checks("server") if row["asset_id"] == second_id))
+        self.assertEqual(self.client.post(url, data={**form, "name": "另一警告规则", "severity": "warning",
+                                                    "server_ids": second_id}, headers=self.headers).status_code, 200)
+        self.assertTrue(all(row["enabled"] for row in monitoring.read_checks("server") if row["asset_id"] == second_id))
+        delete = self.client.post(url, data={"action": "delete", "rule_id": rule["id"], "revision": 1},
+                                  headers=self.headers)
+        self.assertEqual(delete.status_code, 200)
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "dismissed")
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["severity"], "critical")
+        self.assertNotIn((self.server_id, "critical"), monitoring.read_resource_rules()[1])
+        self.assertEqual(len([row for row in monitoring.read_checks("server") if row["asset_id"] == self.server_id]), 4)
+
+    def test_resource_configuration_creates_independent_checks_in_one_submission(self):
+        form = {"action": "create_resources", "asset_id": self.server_id, "interval": "30",
+                "failures": "2", "recovery": "2", "cpu_threshold": "76",
+                "memory_threshold": "82", "disk_threshold": "91", "disk_path": "/data"}
+        url = "/api/monitor/servers"
+        existing = self.client.post(url, data={**form, "cpu_threshold": "", "memory_threshold": ""},
+                                    headers=self.headers)
+        self.assertEqual(existing.status_code, 200)
+        duplicate = self.client.post(url, data=form, headers=self.headers)
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual([row["protocol"] for row in monitoring.read_checks("server")], ["disk"])
+        success = self.client.post(url, data={**form, "disk_path": "/archive"}, headers=self.headers)
+        self.assertEqual(success.json["redirect"], "/monitor/servers")
+        checks = monitoring.read_checks("server")
+        self.assertEqual({(row["protocol"], row["path"]): row["threshold"] for row in checks},
+                         {("cpu", ""): 76, ("memory", ""): 82, ("disk", "/data"): 91,
+                          ("disk", "/archive"): 91})
+        cpu = next(row for row in checks if row["protocol"] == "cpu")
+        edit_url = self.client.get(f"/monitor/servers?edit={cpu['id']}").location
+        self.assertEqual(edit_url, f"/monitor/servers/config?edit={cpu['id']}")
+        edit_page = self.client.get(edit_url).get_data(as_text=True)
+        self.assertIn('<option value="cpu" selected>', edit_page)
+        self.assertIn('name="resource_threshold" data-monitor-required value="76.0"', edit_page)
+
+    def test_existing_check_migrates_with_default_http_rules(self):
+        monitoring.save_check("service", self.form)
+        with monitoring.db(write=True) as conn:
+            for name in ("threshold", "status_min", "status_max"):
+                conn.execute(f"ALTER TABLE monitor_checks DROP COLUMN {name}")
+            conn.execute("ALTER TABLE monitor_incidents DROP COLUMN threshold_alert")
+        models.init_db()
+        check = monitoring.read_checks("service")[0]
+        self.assertEqual((check["threshold"], check["status_min"], check["status_max"]), (None, 200, 299))
+        config_url = "/api/monitor/services"
+        edit = {**self.form, "check_id": check["id"], "latency_threshold": "120.5",
+                "status_min": "300", "status_max": "399"}
+        invalid = self.client.post(config_url, data={**edit, "status_min": "400"}, headers=self.headers)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.client.post(config_url, data=edit, headers=self.headers).status_code, 200)
+        check = monitoring.read_checks("service")[0]
+        self.assertEqual((check["threshold"], check["status_min"], check["status_max"]), (120.5, 300, 399))
+
+    def test_existing_single_rule_schema_migrates_without_losing_alert_history(self):
+        form = {"name": "原有规则", "severity": "critical", "cpu_threshold": "90",
+                "interval": "30", "failures": "1", "recovery": "2"}
+        monitoring.save_resource_rule(form, [self.server_id])
+        check = monitoring.read_checks("server")[0]
+        monitoring.record_probe(check, monitoring.ProbeResult(False, "CPU 达到阈值", "测试主机", True))
+        conn = models.get_conn()
+        try:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            with conn:
+                conn.execute(models.MONITOR_CHECKS_SQL.format(table="old_monitor_checks").replace(
+                    "retired INTEGER NOT NULL DEFAULT 0", "retired INTEGER NOT NULL DEFAULT 0, "
+                    "UNIQUE(kind, asset_id, protocol, port, path)"))
+                conn.execute("INSERT INTO old_monitor_checks SELECT * FROM monitor_checks")
+                conn.execute("DROP TABLE monitor_checks")
+                conn.execute("ALTER TABLE old_monitor_checks RENAME TO monitor_checks")
+                conn.execute("CREATE TABLE old_rule_assets(server_id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL)")
+                conn.execute("INSERT INTO old_rule_assets SELECT server_id, rule_id FROM monitor_rule_assets")
+                conn.execute("DROP TABLE monitor_rule_assets")
+                conn.execute("ALTER TABLE old_rule_assets RENAME TO monitor_rule_assets")
+        finally:
+            conn.close()
+        models.init_db()
+        monitoring.save_resource_rule({**form, "name": "警告规则", "severity": "warning"}, [self.server_id])
+        self.assertEqual(len(monitoring.read_checks("server")), 2)
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["check_id"], check["id"])
+        with monitoring.db() as conn:
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check(monitor_incidents)").fetchall(), [])
+
+    def test_rule_connectivity_and_all_filesystems_apply_while_incident_is_open(self):
+        form = {"name": "全盘与连通性", "severity": "warning", "disk_threshold": "80",
+                "connectivity": "tcp", "connectivity_port": "8080", "latency_threshold": "500",
+                "interval": "30", "failures": "1", "recovery": "2", "server_ids": self.server_id}
+        url = "/api/monitor/servers/rules"
+        self.assertEqual(self.client.post(url, data=form, headers=self.headers).status_code, 200)
+        checks = {row["protocol"]: row for row in monitoring.read_checks("server")}
+        self.assertEqual((checks["tcp"]["port"], checks["tcp"]["threshold"]), (8080, 500))
+        disk = checks["disk"]
+        self.assertEqual(disk["path"], "")
+        output = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 100 22 78 22% /\n/dev/data 100 91 9 91% /data\n"
+        with patch.object(monitoring, "ssh_session"), patch.object(
+                monitoring, "remote_command", return_value=(0, output)) as remote:
+            probe = monitoring.probe(disk, None)
+        self.assertIn("/data", probe.detail)
+        self.assertTrue(probe.threshold_alert)
+        self.assertEqual(remote.call_args.args[1], "LC_ALL=C df -P")
+        monitoring.record_probe(disk, probe)
+        rule = monitoring.read_resource_rules()[0][0]
+        changed = {**form, "rule_id": rule["id"], "revision": rule["revision"],
+                   "disk_threshold": "95", "connectivity_port": "9090"}
+        self.assertEqual(self.client.post(url, data=changed, headers=self.headers).status_code, 200)
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "queued")
+        self.assertEqual({row["protocol"]: row["port"] for row in monitoring.read_checks("server")},
+                         {"disk": 0, "tcp": 9090})
+
+    def test_edit_service_check_with_open_incident(self):
+        monitoring.save_check("service", self.form)
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        check = monitoring.read_checks("service")[0]
+        self.assertEqual(self.client.get(f"/monitor/services/config?edit={check['id']}").status_code, 200)
+        adjusted = self.client.post("/api/monitor/services", data={**self.form, "check_id": check["id"], "failures": "3"},
+                                    headers=self.headers)
+        self.assertEqual(adjusted.status_code, 200)
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "queued")
+        response = self.client.post("/api/monitor/services", data={**self.form, "check_id": check["id"], "path": "/ready"},
+                                    headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "dismissed")
+        self.assertEqual(monitoring.read_checks("service")[0]["path"], "/ready")
+
+    def test_admin_configures_encrypted_notification_channels_and_delivers(self):
+        url = "/api/monitor/notifications"
+        webhook = {"name": "自定义告警", "kind": "generic", "webhook_url": "https://example.com/secret-hook", "enabled": "on"}
+        email = {"name": "值班邮箱", "kind": "email", "smtp_host": "mail.example.com", "smtp_security": "starttls",
+                 "email_from": "sender@example.com", "email_to": "dev@example.com; ops@example.com",
+                 "smtp_username": "sender@example.com", "smtp_password": "smtp-secret", "enabled": "on"}
+        with patch.object(config, "load_aes_key", return_value=b"k" * 32), patch.object(
+                monitoring, "deployment_channels", return_value={}):
+            self.assertEqual(self.client.post(url, data=webhook).status_code, 403)
+            self.assertEqual(self.client.post(url, data=webhook, headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.post(url, data=email, headers=self.headers).status_code, 200)
+            config_page = self.client.get("/monitor/notifications?edit=2").get_data(as_text=True)
+            self.assertIn("dev@example.com, ops@example.com", config_page)
+            self.assertNotIn("smtp-secret", config_page)
+            self.assertNotIn("secret-hook", self.client.get("/monitor/notifications?edit=1").get_data(as_text=True))
+            enabled = monitoring.channels()
+            self.assertEqual(set(enabled), {"db:1", "db:2"})
+            self.assertNotIn("secret-hook", enabled["db:1"]["encrypted_settings"])
+            item = {"channel": "db:1", "message": "告警内容", "incident_id": 4, "id": 7}
+            with patch.object(monitoring, "build_opener") as opener:
+                monitoring.send_notice(item)
+                payload = json.loads(opener.return_value.open.call_args.args[0].data)
+                self.assertEqual(payload, {"text": "告警内容", "incident_id": 4, "delivery_id": 7})
+            with patch.object(monitor_channels.smtplib, "SMTP") as smtp:
+                monitoring.send_notice({**item, "channel": "db:2"})
+                connection = smtp.return_value.__enter__.return_value
+                connection.starttls.assert_called_once()
+                connection.login.assert_called_once_with("sender@example.com", "smtp-secret")
+                self.assertIn("ops@example.com", str(connection.send_message.call_args.args[0]["To"]))
+            self.assertEqual(self.client.post(url, data={"action": "delete", "channel_id": 1},
+                                              headers=self.headers).status_code, 200)
+            self.assertEqual(set(monitoring.channels()), {"db:2"})
+        self.login("operator")
+        self.assertEqual(self.client.get("/monitor/notifications").status_code, 403)
+
+    def test_reminder_frequency_settings_validate_and_render(self):
+        path = "/api/monitor/notifications"
+        page = self.client.get("/monitor/notifications").get_data(as_text=True)
+        self.assertIn('value="0" data-recommended="60"', page)
+        self.assertIn('value="0" data-recommended="30"', page)
+        self.assertIn('value="0" data-recommended="10"', page)
+        form = {"action": "save_reminders", "warning": "60", "severe": "0", "critical": "10"}
+        self.assertEqual(self.client.post(path, data=form).status_code, 403)
+        self.assertEqual(self.client.post(path, data=form, headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.post(path, data={**form, "warning": "15", "critical": "-1"},
+                                          headers=self.headers).status_code, 400)
+        with monitoring.db() as conn:
+            self.assertEqual(monitoring.reminder_intervals(conn), {"warning": 60, "severe": 0, "critical": 10})
+        self.assertIn('value="60" data-recommended="60"',
+                      self.client.get("/monitor/notifications").get_data(as_text=True))
+        self.login("operator")
+        self.assertEqual(self.client.post(path, data=form, headers=self.headers).status_code, 403)
+
+    def test_reminders_follow_severity_and_skip_pending_channel_retries(self):
+        levels = {"warning": "60", "severe": "30", "critical": "10"}
+        start = 1900000000
+        form = {"cpu_threshold": "90", "interval": "30", "failures": "1", "recovery": "2", "notify": "on"}
+        destinations = {"chat": ("https://example.com/chat", "generic"), "mail": ("https://example.com/mail", "generic")}
+        with monitoring.db(write=True) as conn:
+            monitoring.save_reminder_intervals(conn, levels)
+        with patch.object(monitoring, "channels", return_value=destinations), patch.object(
+                monitoring, "time", wraps=time) as clock:
+            for severity in levels:
+                monitoring.save_resource_rule({**form, "name": severity, "severity": severity}, [self.server_id])
+            for offset, check in enumerate(monitoring.read_checks("server")):
+                clock.time.return_value = start + offset
+                monitoring.record_probe(check, monitoring.ProbeResult(False, "CPU 使用率 97%", "测试主机", True))
+                monitoring.tick_incidents(None, "queued")
+            with monitoring.db(write=True) as conn:
+                conn.execute("UPDATE monitor_delivery SET state='sent'")
+                conn.execute("""UPDATE monitor_delivery SET state='queued',attempts=1,next_attempt=?
+                    WHERE channel='mail' AND incident_id=(SELECT id FROM monitor_incidents WHERE severity='critical')""",
+                             (start + 1200,))
+            monitoring.queue_due_reminders(start + 599)
+            clock.time.return_value = start + 600
+            with patch.object(monitoring, "send_notice") as send:
+                self.assertTrue(monitoring.tick_notifications())
+            self.assertEqual(send.call_args.args[0]["channel"], "chat")
+            monitoring.queue_due_reminders(start + 600)
+            with monitoring.db() as conn:
+                deliveries = conn.execute("SELECT * FROM monitor_delivery WHERE is_reminder=1").fetchall()
+                self.assertEqual([row["channel"] for row in deliveries], ["chat"])
+                self.assertIn("紧急 · 重复提醒", deliveries[0]["message"])
+                self.assertIn("97%", deliveries[0]["message"])
+            # A long gap creates one new round for each due fault, with no replay of missed rounds.
+            with monitoring.db(write=True) as conn:
+                conn.execute("UPDATE monitor_delivery SET state='sent'")
+            monitoring.queue_due_reminders(start + 7200)
+            monitoring.queue_due_reminders(start + 7200)
+            with monitoring.db() as conn:
+                counts = conn.execute("""SELECT i.severity, COUNT(*) AS total FROM monitor_delivery d
+                    JOIN monitor_incidents i ON i.id=d.incident_id WHERE d.is_reminder=1 GROUP BY i.severity""").fetchall()
+                self.assertEqual({row["severity"]: row["total"] for row in counts},
+                                 {"critical": 3, "severe": 2, "warning": 2})
+
+    def test_pause_disable_and_recovery_cancel_queued_reminders(self):
+        form = {"name": "紧急规则", "severity": "critical", "cpu_threshold": "90",
+                "interval": "30", "failures": "1", "recovery": "2", "notify": "on"}
+        levels = {"warning": "0", "severe": "0", "critical": "1"}
+        destinations = {"ops": ("https://example.com/ops", "generic")}
+        start = 1900000000
+        with patch.object(monitoring, "channels", return_value=destinations), patch.object(
+                monitoring, "time", wraps=time) as clock:
+            clock.time.return_value = start
+            monitoring.save_resource_rule(form, [self.server_id])
+            check = monitoring.read_checks("server")[0]
+            monitoring.record_probe(check, monitoring.ProbeResult(False, "超限", "测试主机", True))
+            monitoring.tick_incidents(None, "queued")
+            with monitoring.db(write=True) as conn:
+                monitoring.save_reminder_intervals(conn, levels)
+                conn.execute("UPDATE monitor_delivery SET state='sent'")
+            monitoring.queue_due_reminders(start + 60)
+            clock.time.return_value = start + 61
+            monitoring.set_server_paused(self.server_id, True)
+            monitoring.queue_due_reminders(start + 300)
+            clock.time.return_value = start + 300
+            monitoring.set_server_paused(self.server_id, False)
+            monitoring.queue_due_reminders(start + 359)
+            monitoring.queue_due_reminders(start + 360)
+            clock.time.return_value = start + 361
+            with monitoring.db(write=True) as conn:
+                monitoring.save_reminder_intervals(conn, {**levels, "critical": "0"})
+                self.assertEqual([row["state"] for row in conn.execute(
+                    "SELECT state FROM monitor_delivery WHERE is_reminder=1 ORDER BY id")], ["cancelled", "cancelled"])
+                monitoring.save_reminder_intervals(conn, levels)
+            monitoring.queue_due_reminders(start + 421)
+            clock.time.return_value = start + 422
+            check = monitoring.read_checks("server")[0]
+            for _ in range(2):
+                monitoring.record_probe(check, monitoring.ProbeResult(True, "正常", "测试主机"))
+            monitoring.queue_due_reminders(start + 500)
+            with monitoring.db() as conn:
+                self.assertEqual([row["state"] for row in conn.execute(
+                    "SELECT state FROM monitor_delivery WHERE is_reminder=1 ORDER BY id")], ["cancelled"] * 3)
+                self.assertIn("已恢复", conn.execute("SELECT message FROM monitor_delivery ORDER BY id DESC LIMIT 1").fetchone()["message"])
+        self.assertIn("已取消", self.client.get("/ai/monitor-incidents/1").get_data(as_text=True))
+
+    def test_dashboard_prefers_current_monitor_state_and_keeps_ssh_fallback(self):
+        fallback = models.add_server("127.0.0.2", 22, "ops", "", name="未配置监控的服务器")
+        rule = {"name": "警告规则", "severity": "warning", "cpu_threshold": "80",
+                "interval": "30", "failures": "1", "recovery": "2"}
+        monitoring.save_resource_rule(rule, [self.server_id])
+        monitoring.save_resource_rule({**rule, "name": "紧急规则", "severity": "critical"}, [self.server_id])
+        for check in monitoring.read_checks("server"):
+            monitoring.record_probe(check, monitoring.ProbeResult(False, "CPU 达到阈值", "测试主机", True))
+
+        now = time.time()
+        legacy = {self.server_id: {"last_success": now}, fallback: {
+            "last_check": now, "last_success": now - app.SERVER_OFFLINE_AFTER - 60,
+        }}
+        with patch.object(app, "_server_health", legacy), patch.object(app, "start_server_health_monitor"):
+            data = {row["id"]: row for row in self.client.get("/api/dashboard/status").json["servers"]}
+            self.assertEqual(data[self.server_id]["monitor"]["state"], "critical")
+            self.assertEqual(data[self.server_id]["monitor"]["source"], "monitor")
+            self.assertIsNotNone(data[self.server_id]["monitor"]["last_probe"])
+            self.assertEqual(data[fallback]["monitor"]["state"], "offline")
+            self.assertEqual(data[fallback]["monitor"]["source"], "ssh")
+            monitoring.set_server_paused(self.server_id, True)
+            data = {row["id"]: row for row in self.client.get("/api/dashboard/status").json["servers"]}
+            self.assertEqual(data[self.server_id]["monitor"]["state"], "paused")
+            self.assertEqual(data[self.server_id]["monitor"]["tone"], "idle")
+            with patch.object(app, "_probe_server_health") as probe:
+                app.refresh_server_health()
+            probe.assert_called_once()
+            self.assertEqual(probe.call_args.args[0]["id"], fallback)
+
+    def test_threshold_incident_notifies_recovers_and_never_queues_restart(self):
+        monitoring.save_check("service", {**self.form, "auto": "on", "latency_threshold": "100"})
+        check = monitoring.read_checks("service")[0]
+        slow = monitoring.ProbeResult(False, "HTTP 200 · 140 ms", "测试服务", True)
+        monitoring.record_probe(check, slow)
+        self.assertEqual(monitoring.read_checks("service")[0]["state"], "observing")
+        monitoring.record_probe(check, slow)
+        evidence = {"systemd 状态": "failed", "systemd 依赖评估": "isolated"}
+        with patch.object(monitoring, "collect_evidence", return_value=evidence), patch.object(
+                monitoring, "channels", return_value={"ops": ("https://example.com", "generic")}):
+            monitoring.tick_incidents(None, "queued")
+            detail = monitoring.incident_detail(1)
+            self.assertEqual(detail["incident"]["status"], "pending")
+            self.assertEqual(detail["repair_command"], "")
+            self.assertEqual(len(detail["deliveries"]), 1)
+            self.report(True, "HTTP 200 · 70 ms")
+            self.assertEqual(monitoring.read_checks("service")[0]["state"], "alert")
+            self.report(True, "HTTP 200 · 70 ms")
+        self.assertEqual(monitoring.read_checks("service")[0]["state"], "healthy")
+        detail = monitoring.incident_detail(1)
+        self.assertEqual(detail["incident"]["status"], "closed")
+        self.assertEqual(len(detail["deliveries"]), 2)
+
+    def test_failure_is_deduplicated_and_recovery_archives_with_deliveries(self):
+        self.active_client = Mock()
+        self.active_client.chat.return_value = {
+            "content": json.dumps({"analysis": "应用返回 503", "plan": "检查依赖", "verification": "检查 HTTP",
+                                   "recommend_restart": False}),
+            "usage": {"prompt_tokens": 10, "completion_tokens": 15},
+        }
+        with patch.dict(os.environ, {"OPS_MONITOR_WEBHOOKS": '{"test":{"url":"https://example.com/webhook"}}'}):
+            monitoring.save_check("service", self.form)
+            self.report(False, "HTTP 503")
+            self.assertEqual(monitoring.pending_count(), 0)
+            self.report(False, "HTTP 503")
+            self.report(False, "HTTP 503")
+            self.assertEqual(self.client.get("/api/monitor/pending").json["count"], 0)
+            self.assertEqual(monitoring.incident_detail(1)["deliveries"], [])
+            with patch.object(monitoring, "ssh_session", side_effect=TimeoutError):
+                self.assertTrue(monitoring.tick_incidents(None, "queued"))
+            detail = monitoring.incident_detail(1)
+            self.assertEqual(detail["incident"]["status"], "pending")
+            self.assertEqual(monitoring.pending_count(), 1)
+            self.assertEqual(detail["incident"]["failures"], 3)
+            self.assertEqual(detail["diagnosis"]["analysis"], "应用返回 503")
+            self.assertEqual(models.ai_usage_today(), 25)
+            self.assertEqual(models.ai_usage_summary()[0]["calls"], 1)
+            self.assertEqual(self.client.get("/ai/monitor-incidents").status_code, 200)
+            self.assertEqual(self.client.get("/ai/monitor-incidents/1").status_code, 200)
+            self.report(True, "HTTP 200")
+            self.assertEqual(monitoring.pending_count(), 1)
+            self.report(True, "HTTP 200")
+            self.assertEqual(monitoring.pending_count(), 0)
+            with patch.object(monitoring, "send_notice") as send:
+                self.assertTrue(monitoring.tick_notifications())
+                self.assertTrue(monitoring.tick_notifications())
+                self.assertIn("待处理", send.call_args_list[0].args[0]["message"])
+                self.assertIn("已恢复", send.call_args_list[1].args[0]["message"])
+            self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "closed")
+
+    def test_silent_restart_checks_state_then_records_actual_command_and_recovery(self):
+        monitoring.save_check("service", {**self.form, "auto": "on"})
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        diagnosis = {"analysis": "服务失败", "plan": "重启", "verification": "通过健康探测", "recommend_restart": True}
+        with patch.object(ai_service, "analyze_monitor_incident", return_value=diagnosis), \
+             patch.object(monitoring, "collect_evidence", return_value={"systemd 状态": "failed", "systemd 依赖评估": "isolated"}):
+            self.assertTrue(monitoring.tick_incidents(None, "queued"))
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "repair_queued")
+
+        def command_run(ssh, command, dispatched, timeout):
+            self.assertEqual(command, "systemctl restart sample.service")
+            dispatched()
+            return 0, ""
+
+        with patch.object(monitoring, "probe", return_value=(False, "HTTP 503", "测试服务")), \
+             patch.object(monitoring, "ssh_session"), patch.object(monitoring, "systemd_state", return_value="failed"), \
+             patch.object(monitoring, "systemd_impact", return_value="isolated"), \
+             patch.object(monitoring, "remote_command", side_effect=command_run):
+            self.assertTrue(monitoring.tick_incidents(None, "repair_queued"))
+        detail = monitoring.incident_detail(1)
+        self.assertEqual(detail["incident"]["status"], "verifying")
+        self.assertEqual(monitoring.pending_count(), 0)
+        events = {event["label"]: event["detail"] for event in detail["events"]}
+        self.assertIn("systemctl restart sample.service", events["已发送命令"])
+        self.assertIn("退出码 0", events["进入复检"])
+        with monitoring.db(write=True) as conn:
+            conn.execute("UPDATE monitor_incidents SET verify_after=0")
+        self.report(True, "HTTP 200")
+        self.report(True, "HTTP 200")
+        detail = monitoring.incident_detail(1)
+        self.assertEqual(detail["incident"]["status"], "closed")
+        self.assertEqual(detail["deliveries"], [])
+
+    def test_failed_automatic_repair_notifies_and_cannot_be_replayed(self):
+        with patch.dict(os.environ, {"OPS_MONITOR_WEBHOOKS": '{"test":{"url":"https://example.com/webhook"}}'}):
+            monitoring.save_check("service", {**self.form, "auto": "on"})
+            self.report(False, "HTTP 503")
+            self.report(False, "HTTP 503")
+            with patch.object(ai_service, "analyze_monitor_incident", return_value={"recommend_restart": True}), \
+                 patch.object(monitoring, "collect_evidence", return_value={"systemd 状态": "failed", "systemd 依赖评估": "isolated"}):
+                monitoring.tick_incidents(None, "queued")
+            with patch.object(monitoring, "probe", return_value=(False, "HTTP 503", "测试服务")), \
+                 patch.object(monitoring, "ssh_session"), patch.object(monitoring, "systemd_state", return_value="failed"), \
+                 patch.object(monitoring, "systemd_impact", return_value="isolated"), \
+                 patch.object(monitoring, "remote_command", side_effect=TimeoutError):
+                monitoring.tick_incidents(None, "repair_queued")
+            detail = monitoring.incident_detail(1)
+            self.assertEqual(detail["incident"]["status"], "pending")
+            self.assertEqual(detail["incident"]["attempted"], 1)
+            self.assertEqual(detail["deliveries"][0]["state"], "queued")
+            self.assertEqual(self.client.post("/api/monitor/incidents/1", data={"action": "restart"},
+                                              headers=self.headers).status_code, 400)
+
+    def test_confirmation_is_invalidated_if_target_changes_before_execution(self):
+        monitoring.save_check("service", {**self.form, "ai": ""})
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        with patch.object(monitoring, "collect_evidence", return_value={}):
+            monitoring.tick_incidents(None, "queued")
+        detail = monitoring.incident_detail(1)
+        response = self.client.post("/api/monitor/incidents/1",
+            data={"action": "restart", "confirmation": detail["confirmation"]}, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        with monitoring.db(write=True) as conn:
+            conn.execute("UPDATE servers SET ip=? WHERE id=?", ("127.0.0.2", self.server_id))
+        with patch.object(monitoring, "ssh_session") as ssh:
+            monitoring.tick_incidents(None, "repair_queued")
+        ssh.assert_not_called()
+        self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "pending")
+
+    def test_rules_allow_self_healing_without_ai_but_execution_rechecks_business_impact(self):
+        monitoring.save_check("service", {**self.form, "ai": "", "auto": "on"})
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        evidence = {"systemd 状态": "failed", "systemd 依赖评估": "isolated"}
+        with patch.object(ai_service, "analyze_monitor_incident") as analyze, \
+             patch.object(monitoring, "collect_evidence", return_value=evidence):
+            monitoring.tick_incidents(None, "queued")
+        analyze.assert_not_called()
+        detail = monitoring.incident_detail(1)
+        self.assertEqual(detail["diagnosis"]["model"], ai_service.TRADITIONAL_MODEL)
+        self.assertEqual(detail["incident"]["status"], "repair_queued")
+        self.assertEqual(monitoring.pending_count(), 0)
+        with patch.object(monitoring, "probe", return_value=(False, "HTTP 503", "测试服务")), \
+             patch.object(monitoring, "ssh_session"), patch.object(monitoring, "systemd_state", return_value="failed"), \
+             patch.object(monitoring, "systemd_impact", return_value="shared"), \
+             patch.object(monitoring, "remote_command") as command:
+            monitoring.tick_incidents(None, "repair_queued")
+        command.assert_not_called()
+        self.assertEqual(monitoring.pending_count(), 1)
+
+    def test_verification_timeout_promotes_to_pending_without_webhook(self):
+        monitoring.save_check("service", {**self.form, "auto": "on"})
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        with monitoring.db(write=True) as conn:
+            conn.execute("UPDATE monitor_incidents SET status='verifying', auto=1, verify_after=?", (time.time() - 121,))
+        self.assertEqual(monitoring.pending_count(), 0)
+        with patch.object(monitoring, "channels", return_value={}):
+            self.assertFalse(monitoring.tick_notifications())
+        self.assertEqual(monitoring.pending_count(), 1)
+        self.assertEqual(monitoring.incident_detail(1)["events"][-1]["label"], "复检超时")
+
+    def test_systemd_impact_requires_dependency_evidence(self):
+        empty = "RequiredBy=\nRequisiteOf=\nBoundBy=\nConsistsOf="
+        for output, expected in ((empty, "isolated"), (empty + "\nPropagatesStopTo=worker.service", "shared"),
+                                 ("RequiredBy=", "unknown")):
+            with self.subTest(expected=expected), patch.object(monitoring, "remote_command", return_value=(0, output)):
+                self.assertEqual(monitoring.systemd_impact(None, "sample.service"), expected)
 
 
 class JsonBodyBoundaryTests(unittest.TestCase):

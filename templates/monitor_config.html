@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block content %}
+{% set heading = '服务器监控配置' if kind == 'server' else '服务监控配置' %}
+<div class="page-header monitor-page-header">
+  <div>
+    <h1 class="page-title">{{ heading }}</h1>
+    <p class="page-subtitle">选择监控项并设置探测与告警条件。</p>
+  </div>
+  <a class="btn btn-outline" href="{{ url_for('monitor_page', category=category, state=selected or none) }}">返回监控列表</a>
+</div>
+<div class="monitor-layout">
+  <section class="card" id="monitor-config">
+    <div class="card-header"><h2 class="card-title">{{ '编辑监控项' if edit else '新增检查' }}</h2></div>
+    <form class="card-body" data-monitor-form method="post" action="{{ url_for('api_monitor_config', category=category) }}">
+      {% if edit %}<input type="hidden" name="check_id" value="{{ edit.id }}">{% endif %}
+      <div class="monitor-fields">
+        <label>监控资产 <select name="asset_id" class="form-select" required>
+          <option value="">选择资产</option>
+          {% for id, name in names.items() %}<option value="{{ id }}"{% if edit and edit.asset_id == id %} selected{% endif %}>{{ name }} · #{{ id }}</option>{% endfor %}
+        </select></label>
+        <label>监控项 <select name="protocol" id="monitorProtocol" class="form-select">
+          {% for protocol, label in protocols.items() %}
+            <option value="{{ protocol }}"{% if edit and edit.protocol == protocol %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select></label>
+        <label data-monitor-probes="http https tcp">端口 <input class="form-control" type="number" min="1" max="65535" name="port" data-monitor-required value="{{ edit.port if edit and edit.port else (80 if kind == 'service' else 22) }}"></label>
+        <label data-monitor-probes="http https">HTTP 路径 <input class="form-control" name="path" maxlength="200" value="{{ edit.path if edit and edit.protocol in ['http', 'https'] else '/' }}"></label>
+        <label data-monitor-probes="disk">文件系统路径 <input class="form-control" name="disk_path" maxlength="200" value="{{ edit.path if edit and edit.protocol == 'disk' else '' }}" placeholder="留空检查所有文件系统"></label>
+        <label data-monitor-probes="cpu memory disk">使用率阈值（%） <input class="form-control" type="number" min="0.01" max="100" step="0.01" name="resource_threshold" data-monitor-required value="{{ edit.threshold if edit and edit.protocol in resource_labels else 85 }}"></label>
+        <label data-monitor-probes="http https tcp ssh">响应时间阈值（毫秒） <input class="form-control" type="number" min="1" max="30000" step="0.01" name="latency_threshold" placeholder="留空时仅检查可用性" value="{{ edit.threshold if edit and edit.protocol not in resource_labels and edit.threshold is not none else '' }}"></label>
+        <label data-monitor-probes="http https">最小成功状态码 <input class="form-control" type="number" min="200" max="599" name="status_min" data-monitor-required value="{{ edit.status_min if edit else 200 }}"></label>
+        <label data-monitor-probes="http https">最大成功状态码 <input class="form-control" type="number" min="200" max="599" name="status_max" data-monitor-required value="{{ edit.status_max if edit else 299 }}"></label>
+      </div>
+      <fieldset class="monitor-form-section">
+        <legend>检查周期与告警条件</legend>
+        <div class="monitor-fields">
+        <label>间隔（秒） <input class="form-control" type="number" min="10" max="3600" name="interval" value="{{ edit.interval_seconds if edit else 30 }}" required></label>
+        <label>连续异常次数 <input class="form-control" type="number" min="1" max="10" name="failures" value="{{ edit.failure_limit if edit else 2 }}" required></label>
+        <label>连续恢复次数 <input class="form-control" type="number" min="1" max="10" name="recovery" value="{{ edit.recovery_limit if edit else 2 }}" required></label>
+        </div>
+        <p class="monitor-muted monitor-rule-note">读数达到或超过阈值算一次异常。HTTP 耗时统计至收到响应头，SSH 统计至认证成功，TCP 统计至连接成功。</p>
+      </fieldset>
+      <div class="monitor-options">
+        <label><input type="checkbox" name="ai"{% if not edit or edit.ai_enabled %} checked{% endif %}> 优先由已配置的 AI 大模型诊断</label>
+        <small>关闭此选项或大模型不可用时，使用传统运维规则诊断。</small>
+        <label><input type="checkbox" name="notify"{% if edit and edit.notify %} checked{% endif %}> 发送告警通知</label>
+        <small>{{ ('已启用渠道 · ' ~ channels|join('、')) if channels else '暂无已启用的渠道。' }} <a href="{{ url_for('monitor_notifications') }}">消息通知配置</a></small>
+        {% if kind == 'service' %}
+        <label><input type="checkbox" name="auto"{% if edit and edit.auto_pin %} checked{% endif %}> 已确认可独立重启，允许可用性故障自动修复</label>
+        <small>适用于台账已登记单个 systemd 服务重启命令的检查。系统会核对服务依赖和关联监控。响应时间阈值告警进入人工处理。</small>
+        {% endif %}
+      </div>
+      <p data-monitor-error role="alert" class="monitor-error"></p>
+      <button type="submit" class="btn btn-primary">{{ '保存修改' if edit else '创建检查' }}</button>
+      <a href="{{ url_for('monitor_page', category=category, state=selected or none) }}" class="btn btn-outline">取消</a>
+    </form>
+  </section>
+</div>
+{% endblock %}

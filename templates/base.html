@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <link rel="icon" type="image/png" href="/static/images/logo.png?v=1">
-  <title>灵兔洞察系统</title>
+  <title>{% block title %}灵兔洞察系统{% endblock %}</title>
   <link href="/static/lib/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="/static/styles.css?v=70">
+  <link rel="stylesheet" href="/static/styles.css?v=108">
 </head>
 <body class="{% if request.path.startswith('/dashboard') %}dashboard-body{% endif %}">
   <nav class="sidebar" id="sidebar">
@@ -53,7 +53,21 @@
         <span class="menu-text">服务器巡检</span>
       </a>
       {% endif %}
-      {% if can_access('/ai/chat') %}
+      {% if current_user.role == 'admin' and monitor_available %}
+      <div class="menu-dropdown{% if request.path.startswith('/monitor') %} expanded{% endif %}">
+        <a href="#" class="menu-item menu-dropdown-toggle system-menu-item" onclick="toggleDropdown(this, event); return false;">
+          <span class="menu-icon" aria-hidden="true">◉</span>
+          <span class="menu-text">基础监控台</span>
+          <span class="menu-arrow" aria-hidden="true"></span>
+        </a>
+        <div class="menu-dropdown-content">
+          <a href="/monitor/servers" class="menu-item sub-menu-item{% if request.path.startswith('/monitor/servers') %} active{% endif %}"><span class="menu-text">服务器监控</span></a>
+          <a href="/monitor/services" class="menu-item sub-menu-item{% if request.path.startswith('/monitor/services') %} active{% endif %}"><span class="menu-text">服务监控</span></a>
+          <a href="{{ url_for('monitor_notifications') }}" class="menu-item sub-menu-item{% if request.path == '/monitor/notifications' %} active{% endif %}"><span class="menu-text">消息通知配置</span></a>
+        </div>
+      </div>
+      {% endif %}
+      {% if can_access('/ai/chat') or can_access('/ai/knowledge') %}
       <div class="menu-dropdown ai-menu-dropdown{% if request.path.startswith('/ai') %} expanded{% endif %}">
         <a href="#" class="menu-item menu-dropdown-toggle system-menu-item" onclick="toggleDropdown(this, event); return false;">
           <span class="menu-icon"><img src="/static/images/logo-robot.png" alt="" class="ai-logo-icon" aria-hidden="true"></span>
@@ -61,9 +75,19 @@
           <span class="menu-arrow" aria-hidden="true"></span>
         </a>
         <div class="menu-dropdown-content">
+          {% if can_access('/ai/chat') %}
           <a href="/ai/chat" class="menu-item sub-menu-item{% if request.path in ['/ai', '/ai/chat'] %} active{% endif %}"><span class="menu-text">AI会话</span></a>
+          {% endif %}
+          {% if can_access('/ai/knowledge') %}
+          <a href="/ai/knowledge" class="menu-item sub-menu-item{% if request.path == '/ai/knowledge' %} active{% endif %}"><span class="menu-text">AI知识库</span></a>
+          {% endif %}
+          {% if can_access('/ai/insights') %}
           <a href="/ai/insights" class="menu-item sub-menu-item{% if request.path == '/ai/insights' %} active{% endif %}"><span class="menu-text">巡检解读</span></a>
+          {% endif %}
           {% if current_user.role == 'admin' %}
+          {% if monitor_available %}
+          <a href="/ai/monitor-incidents" class="menu-item sub-menu-item{% if request.path.startswith('/ai/monitor-incidents') %} active{% endif %}"><span class="menu-text">监控故障处置</span></a>
+          {% endif %}
           <a href="/ai/operation-audit" class="menu-item sub-menu-item{% if request.path in ['/ai/operation-audit', '/ai/conversation-audit'] %} active{% endif %}"><span class="menu-text">操作审计</span></a>
           <a href="/ai/models" class="menu-item sub-menu-item{% if request.path == '/ai/models' %} active{% endif %}"><span class="menu-text">模型配置</span></a>
           <a href="/ai/usage" class="menu-item sub-menu-item{% if request.path == '/ai/usage' %} active{% endif %}"><span class="menu-text">用量统计</span></a>
@@ -134,7 +158,7 @@
       <div class="sidebar-actions">
         <a href="/profile" class="sidebar-action-btn sidebar-action-exit">退出</a>
       </div>
-      <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()">
+      <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()" aria-label="切换导航宽度" aria-expanded="false">
         <span class="toggle-icon">◀</span>
       </button>
     </div>
@@ -145,12 +169,19 @@
   </main>
   
   <script src="/static/lib/socket.io.min.js"></script>
-  <script src="/static/lib/axios.min.js"></script>
-  <script src="/static/app.js?v=10"></script>
-  <script src="/static/app-shell.js?v=8"></script>
+  <script src="/static/lib/axios.min.js?v=2"></script>
+  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app-shell.js?v=11"></script>
+  {% if current_user.role == 'admin' and monitor_available %}<script src="/static/monitor.js?v=8" defer></script>{% endif %}
   <script>
     function toggleSidebar() {
-      document.getElementById('sidebar').classList.toggle('collapsed');
+      var sidebar = document.getElementById('sidebar');
+      var toggle = document.getElementById('sidebarToggle');
+      if (window.matchMedia('(max-width: 1100px)').matches) {
+        toggle.setAttribute('aria-expanded', String(sidebar.classList.toggle('mobile-expanded')));
+        return;
+      }
+      sidebar.classList.toggle('collapsed');
       document.querySelector('main').classList.toggle('sidebar-collapsed');
     }
     
@@ -162,6 +193,16 @@
         if (item !== dropdown) item.classList.remove('expanded');
       });
       dropdown.classList.toggle('expanded', !isExpanded);
+      if (!isExpanded) {
+        var menu = dropdown.closest('.sidebar-menu');
+        var viewport = menu.getBoundingClientRect();
+        var bounds = dropdown.getBoundingClientRect();
+        if (bounds.top < viewport.top) {
+          menu.scrollTop += bounds.top - viewport.top;
+        } else if (bounds.bottom > viewport.bottom) {
+          menu.scrollTop += Math.min(bounds.bottom - viewport.bottom, bounds.top - viewport.top);
+        }
+      }
     }
 
   </script>

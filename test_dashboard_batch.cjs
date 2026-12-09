@@ -7,6 +7,10 @@ const canvas={width:0,height:0,getContext:()=>ctx,getBoundingClientRect:()=>({wi
 const c={console,window:{devicePixelRatio:1},sceneRotX:22,sceneRotY:0,scenePanX:0,scenePanY:0,editView:false,projectionFitCache:null,focusRow:null,focusRack:'',selectedRackName:'',rackDrag:null,rackScene:[],rackZones:[],rackHitAreas:[],rackCabinetAreas:[],rackRowDropAreas:[],RACK_SLOT_CAPACITY:15,STATUS:{online:{key:'normal',label:'正常'},offline:{key:'error',label:'报错'},checking:{key:'warning',label:'警告'}},byId:()=>canvas};
 vm.createContext(c);
 for(const name of ['polygon','rowCode','densityProfile','worldPoint','projectedBounds','buildProjector','roundedRect','paintPolygon','drawOpenRackFloor','drawRack3D','drawRackScene','statusOf','arrangeRack','rackLocation','naturalCompare','naturalParts']){const a=source.indexOf('  function '+name+'('),b=source.indexOf('\n  function ',a+4);assert(a>=0,name);vm.runInContext(source.slice(a,b),c);}
+const severe=c.statusOf({status:'online',monitor:{state:'severe',tone:'error',label:'严重'}});
+const emergency=c.statusOf({status:'checking',monitor:{state:'critical',tone:'error',label:'紧急'}});
+const paused=c.statusOf({status:'offline',monitor:{state:'paused',tone:'idle',label:'暂停'}});
+assert.equal(severe.label,'严重');assert.notEqual(severe.color,emergency.color);assert(emergency.rank>severe.rank);assert.equal(paused.rank,0);
 let cases=0;const start=Date.now();
 for(const count of [1,4,20,50,100])for(const size of [[600,400],[1200,700],[2400,1400]]){
  [width,height]=size;c.rackScene=[];const rows=[];

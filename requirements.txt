@@ -4,7 +4,9 @@ python-socketio==5.16.3
 python-engineio==4.13.3
 gunicorn==23.0.0
 paramiko==5.0.0
-cryptography==49.0.0
+cryptography==51.0.1
 openpyxl==3.1.5
+defusedxml==0.7.1
 reportlab==5.0.0
-pillow==12.2.0
+pypdf==7.2.0
+pillow==13.0.0

@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block content %}
+{% set action_url = url_for('api_monitor_incident_action', incident_id=incident.id) %}
+{% set can_handle = check.enabled and incident.status == 'pending' %}
+<div class="page-header">
+  <h1 class="page-title">{{ incident.target }} · 故障 #{{ incident.id }}</h1>
+  <p class="page-subtitle">{% if incident.severity %}{{ levels[incident.severity] }} · {% endif %}{{ '阈值告警' if incident.threshold_alert else '探测异常' }} · {{ status[incident.status] }} · {{ stamp(incident.opened_at) }}{% if incident.closed_at %} 至 {{ stamp(incident.closed_at) }}{% endif %}</p>
+  <div class="monitor-actions">
+    {% if can_open_chat %}<a class="btn btn-primary btn-sm" href="{{ url_for('ai_page', incident=incident.id) }}">到 AI 会话处理</a>{% endif %}
+    <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_incidents_page') }}">返回故障记录</a>
+    <a class="btn btn-outline btn-sm" href="{{ request.path }}">刷新</a>
+  </div>
+</div>
+<div class="monitor-layout">
+  <section class="card">
+    <div class="card-header"><h2 class="card-title">问题分析与修复方案</h2></div>
+    <div class="card-body">
+      <p><strong>最近探测</strong> {{ incident.latest }} · 累计失败 {{ incident.failures }} 次</p>
+      {% if not check.enabled %}<p class="monitor-error">检查已暂停，恢复监控后可继续复检。</p>{% endif %}
+      {% if diagnosis %}
+        {% if diagnosis.service_status %}<p class="monitor-error">{{ diagnosis.service_status }}</p>{% endif %}
+        {% if diagnosis.model %}<p class="monitor-muted">诊断模型 {{ diagnosis.model }}</p>{% endif %}
+        <dl class="monitor-summary">
+          <dt>诊断分析</dt><dd>{{ diagnosis.analysis }}</dd>
+          <dt>建议方案</dt><dd>{{ diagnosis.plan }}</dd>
+          <dt>复检条件</dt><dd>{{ diagnosis.verification }}</dd>
+          <dt>诊断建议重启</dt><dd>{{ '是' if diagnosis.recommend_restart else '否' }}</dd>
+        </dl>
+      {% else %}
+        <p>诊断结果将在取证完成后显示。</p>
+      {% endif %}
+      {% if evidence %}
+      <details>
+        <summary>查看取证快照</summary>
+        <pre class="monitor-detail">{{ evidence | tojson(indent=2) }}</pre>
+      </details>
+      {% endif %}
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-header"><h2 class="card-title">处置与复检</h2></div>
+    <div class="card-body">
+      {% if repair_command %}
+      <form data-monitor-form data-confirm="确认对所示主机执行登记的重启命令？" method="post" action="{{ action_url }}">
+        <input type="hidden" name="action" value="restart">
+        <input type="hidden" name="confirmation" value="{{ confirmation }}">
+        <p>在 {{ repair_target }} 执行 <code>{{ repair_command }}</code></p>
+        <button class="btn btn-primary" type="submit">确认并执行</button>
+      </form>
+      {% endif %}
+      {% if can_handle %}
+      <div class="monitor-actions monitor-section">
+        <form data-monitor-form action="{{ action_url }}" method="post">
+          <input type="hidden" name="action" value="verify"><button class="btn btn-outline btn-sm">启动复检</button>
+        </form>
+        {% if not incident.attempted %}
+        <form data-monitor-form action="{{ action_url }}" method="post">
+          <input type="hidden" name="action" value="retry_ai"><button class="btn btn-outline btn-sm">重新诊断</button>
+        </form>
+        {% endif %}
+      </div>
+      {% endif %}
+      <p><strong>实际根因</strong> {{ incident.root_cause or '未确认' }}</p>
+      <details>
+        <summary>补录实际处置</summary>
+        <form class="monitor-options" data-monitor-form method="post" action="{{ action_url }}">
+          <input type="hidden" name="action" value="notes">
+          <label>已确认的根因及证据 <textarea class="form-control" name="root_cause" maxlength="1000" rows="2"></textarea></label>
+          <label>实际方案与操作过程 <textarea class="form-control" name="process" maxlength="4000" rows="3"></textarea></label>
+          <label>实际执行命令（移除凭据） <textarea class="form-control" name="command" maxlength="2000" rows="2"></textarea></label>
+          <div><button type="submit" class="btn btn-primary btn-sm">保存处置记录</button></div>
+          <span data-monitor-error role="alert" class="monitor-error"></span>
+        </form>
+      </details>
+      {% if not check.enabled and not incident.closed_at %}
+      <details class="monitor-section">
+        <summary>终止故障</summary>
+        <form class="monitor-options" data-monitor-form method="post" action="{{ action_url }}">
+          <input type="hidden" name="action" value="dismiss">
+          <label>终止原因 <textarea class="form-control" name="process" maxlength="4000" rows="2" required></textarea></label>
+          <div><button class="btn btn-outline btn-sm" type="submit">终止并归档</button></div>
+        </form>
+      </details>
+      {% endif %}
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-header"><h2 class="card-title">处置记录与通知</h2></div>
+    <div class="card-body">
+      <ol class="monitor-timeline">
+      {% for event in events %}
+        <li><strong>{{ event.label }}</strong> <small>{{ stamp(event.at) }} · {{ event.actor }}</small><p>{{ event.detail }}</p></li>
+      {% endfor %}
+      </ol>
+      {% if deliveries %}
+        <h3 class="monitor-subheading">外部通知</h3>
+        <ul>
+        {% for delivery in deliveries %}
+          <li>{{ delivery.channel }}{% if delivery.is_reminder %} · 重复提醒{% endif %} · {{ {'queued':'等待投递','sent':'已发送','failed':'发送失败','cancelled':'已取消'}[delivery.state] }}（尝试 {{ delivery.attempts }} 次）</li>
+        {% endfor %}
+        </ul>
+      {% endif %}
+    </div>
+  </section>
+</div>
+{% endblock %}

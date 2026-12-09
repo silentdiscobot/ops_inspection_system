@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <h1 class="page-title">监控故障处置</h1>
+  <p class="page-subtitle">查看人工待办、自动处置进度及归档记录。</p>
+</div>
+<section class="card">
+  <div class="card-header"><h2 class="card-title">{{ '待处理故障' if pending_only else '故障记录' }}</h2>
+    <div class="monitor-actions">
+      <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_incidents_page', state=none if pending_only else 'pending') }}">{{ '全部故障' if pending_only else '查看待办' }}</a>
+      <a class="btn btn-outline btn-sm" href="{{ request.full_path.rstrip('?') }}">刷新</a>
+    </div>
+  </div>
+  <div class="card-body table-responsive">
+    <table class="table align-middle monitor-table">
+      <thead><tr><th>资产</th><th>故障状态</th><th>最近探测</th><th>首次触发</th><th>归档时间</th><th>详情</th></tr></thead>
+      <tbody>
+      {% for item in incidents %}
+        <tr>
+          <td><strong>{{ item.target }}</strong><small>{{ '服务器' if item.kind == 'server' else '服务' }}{% if item.severity %} · {{ levels[item.severity] }}{% endif %}</small></td>
+          <td><span class="monitor-state {{ 'good' if item.status == 'closed' else ('bad' if item.status == 'pending' else '') }}">{{ status[item.status] }}</span></td>
+          <td>{{ item.latest }}<small>累计失败 {{ item.failures }} 次</small></td>
+          <td>{{ stamp(item.opened_at) }}</td><td>{{ stamp(item.closed_at) }}</td>
+          <td><a href="{{ url_for('monitor_incident_page', incident_id=item.id) }}">故障 #{{ item.id }}</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6">{{ '当前没有待处理故障。' if pending_only else '当前没有监控故障记录。' }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if page > 1 or has_next %}
+    <nav class="monitor-actions" aria-label="故障记录分页">
+      {% if page > 1 %}<a href="{{ url_for('monitor_incidents_page', page=page - 1, state='pending' if pending_only else none) }}" class="btn btn-outline btn-sm">上一页</a>{% endif %}
+      {% if has_next %}<a href="{{ url_for('monitor_incidents_page', page=page + 1, state='pending' if pending_only else none) }}" class="btn btn-outline btn-sm">下一页</a>{% endif %}
+    </nav>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

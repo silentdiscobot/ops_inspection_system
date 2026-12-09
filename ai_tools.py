@@ -15,6 +15,7 @@ import json
 import re
 
 import ai_codex_tools
+import ai_knowledge
 import config
 import models
 
@@ -79,6 +80,8 @@ def available_specs(context=None):
     context = context or default_context()
     specs = []
     for spec in TOOL_SPECS:
+        if bool(spec.get("knowledge_only")) != ("knowledge_scope" in context):
+            continue
         if spec.get("admin_only") and context.get("role") != "admin":
             continue
         specs.append(spec)
@@ -143,6 +146,8 @@ def execute(name, args, context=None):
         raise ToolError(f"未知工具：{name}")
     if spec.get("admin_only") and context.get("role") != "admin":
         raise ToolError("当前角色无权使用该工具")
+    if bool(spec.get("knowledge_only")) != ("knowledge_scope" in context):
+        raise ToolError("当前轮次无权使用该工具")
     if not isinstance(args, dict):
         raise ToolError("工具参数格式不正确")
     return spec["handler"](args, context)
@@ -778,7 +783,30 @@ def _make_action_handler(normalizer, action_type):
 
 
 # ---------------- 工具清单 ----------------
+def _tool_search_knowledge(args, context):
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip() or len(query) > 160:
+        raise ToolError("请输入 1 至 160 字的知识库检索词")
+    document_ids, auto = context["knowledge_scope"]
+    try:
+        references = ai_knowledge.citations(context["username"], query.strip(), document_ids, auto)
+    except ai_knowledge.KnowledgeError as exc:
+        raise ToolError(str(exc)) from exc
+    return {"ok": True, "kind": "result", "references": references}
+
+
 TOOL_SPECS = [
+    {
+        "name": "search_knowledge", "level": LEVEL_READ, "title": "检索知识库",
+        "description": "在当前知识问答已授权的范围内，用更具体的关键词查找文档片段。",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "maxLength": 160}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "handler": _tool_search_knowledge, "knowledge_only": True,
+    },
     {
         "name": "list_servers", "level": LEVEL_READ, "title": "查询服务器清单",
         "description": "查询本系统的服务器资产清单（可选关键字过滤，匹配名称/IP/备注）。返回 server_id、名称、IP、操作系统、资源类型与分组。",

@@ -70,9 +70,11 @@
 
       <div class="ai-composer">
         <textarea id="aiInput" class="form-control" rows="2"
-          placeholder="例如：最近一次巡检有哪些异常？10.0.0.11 的磁盘还剩多少空间？"></textarea>
+          {% if monitor_chat_draft %}data-monitor-incident="{{ monitor_incident_id }}"{% endif %}
+          placeholder="例如：最近一次巡检有哪些异常？10.0.0.11 的磁盘还剩多少空间？">{{ monitor_chat_draft|default('') }}</textarea>
         <div class="ai-composer-actions">
           <span class="ai-composer-hint" id="aiComposerHint"></span>
+          <button type="button" class="btn btn-outline btn-sm" id="aiKnowledgePick">引用知识库</button>
           <button type="button" class="btn btn-outline btn-sm" id="aiCancel" hidden>停止生成</button>
           <label class="ai-access-pick">
             <span class="ai-access-pick-label" id="aiAccessPickLabel">访问</span>
@@ -84,6 +86,7 @@
           </label>
           <button type="button" class="btn btn-primary" id="aiSend">发送</button>
         </div>
+        <div id="aiKnowledgeSelection" class="ai-meta" aria-live="polite"></div>
         <div class="ai-composer-tip">
           Enter 发送 · Shift+Enter 换行 ·
           最多 {{ ai_config.max_input_chars }} 字
@@ -93,6 +96,67 @@
     </div>
   </section>
 </div>
+
+<dialog id="aiKnowledgePicker" class="knowledge-dialog knowledge-picker" aria-labelledby="aiKnowledgePickerTitle" aria-describedby="aiKnowledgePickerHelp">
+  <form id="aiKnowledgePickerForm" class="knowledge-form knowledge-picker-form">
+    <header class="knowledge-picker-header">
+      <div>
+        <h2 id="aiKnowledgePickerTitle">引用知识库</h2>
+        <p id="aiKnowledgePickerHelp">选择本轮要引用的文档，或开启自动检索。</p>
+      </div>
+      <button type="button" class="knowledge-picker-close" aria-label="关闭引用知识库" data-close-dialog>×</button>
+    </header>
+    <div class="knowledge-picker-body">
+      <section class="knowledge-picker-search" aria-label="文档搜索">
+        <label for="aiKnowledgeSearch">搜索文档</label>
+        <input id="aiKnowledgeSearch" class="form-control" type="search" maxlength="160" placeholder="搜索标题、标签或正文" autocomplete="off" autofocus>
+        <div class="knowledge-picker-results">
+          <p id="aiKnowledgePickerStatus" class="knowledge-picker-status" role="status"></p>
+          <button type="button" class="btn btn-outline btn-sm" id="aiKnowledgeRetry" hidden>重试</button>
+          <ul id="aiKnowledgeChoices" class="knowledge-picker-choices" aria-label="可选文档"></ul>
+        </div>
+      </section>
+      <section class="knowledge-picker-selection" aria-labelledby="aiKnowledgeSelectedTitle">
+        <div class="knowledge-picker-selection-head">
+          <h3 id="aiKnowledgeSelectedTitle">已选文档 <span id="aiKnowledgeCount" aria-live="polite">0 / 3</span></h3>
+          <button type="button" class="knowledge-picker-clear" id="aiKnowledgeClear" disabled>清空</button>
+        </div>
+        <ul id="aiKnowledgeChosen" class="knowledge-picker-chosen" aria-label="已选文档列表"></ul>
+        <p id="aiKnowledgeEmpty" class="knowledge-picker-empty">尚未选择文档</p>
+        <p id="aiKnowledgeLimit" class="knowledge-picker-limit" role="status"></p>
+        <label class="knowledge-picker-auto">
+          <input id="aiKnowledgeAuto" type="checkbox" aria-describedby="aiKnowledgeAutoHelp">
+          <span><strong>自动检索</strong><small id="aiKnowledgeAutoHelp">根据本轮问题查找相关知识库片段。</small></span>
+        </label>
+      </section>
+    </div>
+    <footer class="knowledge-actions knowledge-picker-footer">
+      <p class="knowledge-picker-mode">启用引用后，本轮仅进行知识问答。</p>
+      <button type="button" class="btn btn-secondary" data-close-dialog>取消</button>
+      <button type="submit" class="btn btn-primary">应用引用</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="aiKnowledgeSave" class="knowledge-dialog" aria-labelledby="aiKnowledgeSaveTitle">
+  <form id="aiKnowledgeSaveForm" class="knowledge-form">
+    <h2 id="aiKnowledgeSaveTitle">存入知识库</h2>
+    <label>标题 <input name="title" class="form-control" required maxlength="160"></label>
+    <label>标签 <input name="tags" class="form-control" maxlength="200" placeholder="例如：磁盘、故障排查"></label>
+    <label>可见范围
+      <select name="visibility" class="form-select">
+        <option value="private">仅自己</option>
+        {% if current_user.role == 'admin' %}<option value="shared">团队共享</option>{% endif %}
+      </select>
+    </label>
+    <label>正文 <textarea name="body" class="form-control" required rows="10" maxlength="100000"></textarea></label>
+    <p id="aiKnowledgeSaveStatus" role="status"></p>
+    <div class="knowledge-actions">
+      <button type="button" class="btn btn-secondary" data-close-dialog>取消</button>
+      <button type="submit" class="btn btn-primary">保存文档</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- Skills 管理 -->
 <div id="aiSkillsOverlay" class="modal-overlay" style="display:none;">
@@ -189,5 +253,5 @@
   };
 </script>
 <script src="/static/ai-markdown.js?v=1"></script>
-<script src="/static/ai.js?v=11"></script>
+<script src="/static/ai.js?v=15"></script>
 {% endblock %}

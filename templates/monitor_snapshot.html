@@ -1,0 +1,45 @@
+<div id="monitorSnapshot" class="monitor-layout" data-refresh-url="{{ url_for('monitor_page', category=category, state=selected or none, q=keyword or none, rule_level=rule_level or none, view='snapshot') }}">
+  {% if kind == 'service' %}
+  <nav class="monitor-stats" aria-label="按监控状态筛选">
+    {% for state, label in [('', '监控服务器' if kind == 'server' else '全部检查')] + (states.items()|list) %}
+    <a class="monitor-stat {{ state or 'all' }}" href="{{ url_for('monitor_page', category=category, state=state or none) }}"{% if state == selected %} aria-current="true"{% endif %}>
+      <span>{{ label }}</span><strong>{{ counts[state] if state else total }}</strong>
+    </a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">{{ states[selected] if selected else ('服务器列表' if kind == 'server' else '监控检查') }}</h2>
+      <div class="monitor-actions">
+        <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_incidents_page') }}">故障记录</a>
+        <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_page', category=category, state=selected or none, q=keyword or none, rule_level=rule_level or none) }}">刷新</a>
+      </div>
+    </div>
+    {% if kind == 'server' %}
+    <form class="monitor-server-filters" method="get" action="{{ url_for('monitor_page', category=category) }}">
+      <label>服务器名称或 IP <input class="form-control" type="search" name="q" value="{{ keyword }}" placeholder="输入名称或 IP"></label>
+      <label>监控状态 <select class="form-select" name="state">
+        <option value="">全部状态</option>
+        {% for value, label in states.items() %}<option value="{{ value }}"{% if selected == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select></label>
+      <label>阈值规则 <select class="form-select" name="rule_level">
+        <option value="">全部规则</option>
+        {% for value, label in levels.items() %}<option value="{{ value }}"{% if rule_level == value %} selected{% endif %}>已配置{{ label }}规则</option>{% endfor %}
+        <option value="unassigned"{% if rule_level == 'unassigned' %} selected{% endif %}>未配置阈值规则</option>
+      </select></label>
+      <div class="monitor-actions">
+        <button type="submit" class="btn btn-primary">筛选</button>
+        {% if keyword or selected or rule_level %}<a class="btn btn-outline" href="{{ url_for('monitor_page', category=category) }}">清除</a>{% endif %}
+      </div>
+    </form>
+    {% include "monitor_server_groups.html" %}
+    {% else %}
+    <div class="card-body">
+      {% with checks=rows, per_server=false %}
+        {% include "monitor_check_table.html" %}
+      {% endwith %}
+    </div>
+    {% endif %}
+  </section>
+</div>

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="dc-wall" id="dataCenterWall" data-health-interval="{{ server_health_interval }}">
+<div class="dc-wall" id="dataCenterWall">
   <canvas class="dc-scene-canvas" id="dcSceneCanvas" aria-hidden="true"></canvas>
   <div class="dc-ambient" aria-hidden="true"><i></i><i></i><i></i></div>
 
@@ -22,15 +22,15 @@
       <span class="dc-room-loading">正在读取机房…</span>
     </div>
     <div class="dc-legend" aria-label="状态图例">
-      <span><i class="normal"></i>正常</span><span><i class="warning"></i>警告</span><span><i class="error"></i>报错</span>
+      <span><i class="normal"></i>正常</span><span><i class="warning"></i>警告</span><span><i class="severe"></i>严重</span><span><i class="error"></i>紧急或故障</span><span><i class="idle"></i>等待或暂停</span>
     </div>
   </section>
 
   <section class="dc-kpis">
     <article><span class="dc-kpi-symbol">▤</span><div><small>机柜总数</small><strong id="dcRackCount">0</strong></div><em>RACKS</em></article>
     <article><span class="dc-kpi-symbol normal">●</span><div><small>正常服务器</small><strong id="dcNormalCount">0</strong></div><em>NORMAL</em></article>
-    <article><span class="dc-kpi-symbol warning">▲</span><div><small>警告服务器</small><strong id="dcWarningCount">0</strong></div><em>WARNING</em></article>
-    <article><span class="dc-kpi-symbol error">◆</span><div><small>报错服务器</small><strong id="dcErrorCount">0</strong></div><em>ERROR</em></article>
+    <article><span class="dc-kpi-symbol warning">▲</span><div><small>警告或观察</small><strong id="dcWarningCount">0</strong></div><em>WARNING</em></article>
+    <article><span class="dc-kpi-symbol error">◆</span><div><small>严重、紧急或故障</small><strong id="dcErrorCount">0</strong></div><em>ERROR</em></article>
   </section>
 
   <section class="dc-stage">
@@ -42,8 +42,9 @@
         <div><dt>物理机总数</dt><dd id="dcServerCount">0</dd></div>
         <div><dt>已上架物理机</dt><dd id="dcMountedCount">0</dd></div>
         <div><dt>未标注机柜</dt><dd id="dcUnassignedCount">0</dd></div>
+        <div><dt>等待或暂停</dt><dd id="dcIdleCount">0</dd></div>
       </dl>
-      <div class="dc-probe-note"><i></i><span>探测周期 {{ server_health_interval // 60 }} 分钟<br>连续 {{ server_offline_minutes }} 分钟失败标记报错</span></div>
+      <div class="dc-probe-note"><i></i><span>优先显示基础监控台结果。未配置时使用 SSH 探测。</span></div>
     </aside>
 
     <div class="dc-cabinet-zone">
@@ -88,7 +89,7 @@
     </aside>
   </section>
 
-  <footer class="dc-footer"><span><i></i> HEALTH MONITOR ACTIVE</span><span>点击服务器查看详情 · 编辑视角调整机柜排布</span><span>SSH PROBE / AES SECURED</span></footer>
+  <footer class="dc-footer"><span><i></i> HEALTH MONITOR ACTIVE</span><span>点击服务器查看详情 · 编辑视角调整机柜排布</span></footer>
 
   <div class="dc-server-popover" id="dcServerPopover" hidden role="dialog" aria-modal="true" aria-labelledby="dcDetailName">
     <button type="button" id="dcDetailClose" aria-label="关闭">×</button>
@@ -99,9 +100,10 @@
       <div><dt>机房</dt><dd id="dcDetailRoom">-</dd></div>
       <div><dt>机柜 / U位</dt><dd id="dcDetailRack">-</dd></div>
       <div><dt>资源类型</dt><dd id="dcDetailType">-</dd></div>
-      <div><dt>最近在线</dt><dd id="dcDetailLastSeen">-</dd></div>
+      <div><dt>状态来源</dt><dd id="dcDetailSource">-</dd></div>
+      <div><dt>最近探测</dt><dd id="dcDetailLastSeen">-</dd></div>
     </dl>
   </div>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/data-center-dashboard.js?v=36"></script>{% endblock %}
+{% block scripts %}<script src="/static/data-center-dashboard.js?v=38"></script>{% endblock %}

@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var allServers = [], selectedRoom = '', statusTimer = null, clockTimer = null, disposed = false, lastStatusFingerprint = '';
+  var allServers = [], selectedRoom = '', statusTimer = null, clockTimer = null, disposed = false, lastStatusFingerprint = '', selectedServerId = null;
   var sceneFrame = null, sceneLastTime = 0, autoView = true, dragging = false, dragMode = '', dragX = 0, dragY = 0, sceneRotX = 22, sceneRotY = -22, scenePanX = 0, scenePanY = 0;
   var rackScene = [], rackZones = [], rackHitAreas = [], rackCabinetAreas = [], rackRowDropAreas = [], dragDistance = 0;
   var rackLayout = {rows:[]}, activeZoneKey = '', rackDrag = null, selectedRackName = '', editView = false;
@@ -23,8 +23,8 @@
   }
   var STATUS = {
     online: {key:'normal', label:'正常'},
-    checking: {key:'warning', label:'警告'},
-    offline: {key:'error', label:'报错'}
+    checking: {key:'idle', label:'探测中'},
+    offline: {key:'error', label:'掉线'}
   };
 
   function byId(id) { return document.getElementById(id); }
@@ -76,7 +76,14 @@
     if (server.room_affiliation) return [server.room_affiliation];
     return server.rooms && server.rooms.length ? server.rooms : ['未分配机房'];
   }
-  function statusOf(server) { return STATUS[server.status] || STATUS.checking; }
+  function statusOf(server) {
+    var monitor = server.monitor, fallback = STATUS[server.status] || STATUS.checking;
+    var key = monitor ? monitor.tone : fallback.key, state = monitor ? monitor.state : server.status;
+    var color = {normal:'#24c996',warning:'#e9a52a',error:'#eb5967',idle:'#8b9bae'}[key] || '#8b9bae';
+    return {key:key, state:state, label:monitor ? monitor.label : fallback.label,
+      color:state === 'severe' ? '#f4783e' : color,
+      rank:state === 'critical' ? 4 : key === 'error' ? 3 : key === 'warning' ? 2 : 0};
+  }
   function physicalIpOf(server) { return String(server&&server.physical_ip||'').trim(); }
   function isPhysicalServer(server) { return String(server&&server.resource_type||'').trim()==='物理机'&&!!physicalIpOf(server); }
   function layoutStorageKey(zoneKey) { return 'lingtu:data-center:rack-layout:' + zoneKey; }
@@ -166,7 +173,7 @@
     return arranged.sort(function(a,b) { return a.slot - b.slot; });
   }
   function rackCard(name, servers, index) {
-    var arranged = arrangeRack(servers), counts = {normal:0,warning:0,error:0};
+    var arranged = arrangeRack(servers), counts = {normal:0,warning:0,error:0,idle:0};
     servers.forEach(function(server) { counts[statusOf(server).key]++; });
     var units = '';
     for (var u = RACK_SLOT_CAPACITY; u >= 1; u--) units += '<i><span>' + (u % 5 === 0 || u === 1 ? u : '') + '</span></i>';
@@ -190,7 +197,7 @@
       if (racks[a].name === '未分配') return 1; if (racks[b].name === '未分配') return -1; return naturalCompare(racks[a].name,racks[b].name);
     });
     rackScene = keys.map(function(key) {
-      var entry=racks[key],arranged = arrangeRack(entry.servers), counts = {normal:0,warning:0,error:0};
+      var entry=racks[key],arranged = arrangeRack(entry.servers), counts = {normal:0,warning:0,error:0,idle:0};
       arranged.forEach(function(item) { counts[statusOf(item.server).key]++; });
       return {id:key,name:entry.name,room:entry.room,roomKey:entry.roomKey,servers:entry.servers,arranged:arranged,counts:counts};
     });
@@ -210,14 +217,14 @@
     updateFocusTools();
   }
   function renderAlerts(servers) {
-    var alerts = servers.filter(function(server) { return statusOf(server).key !== 'normal'; }).sort(function(a,b) {
-      return (a.status === 'offline' ? 0 : 1) - (b.status === 'offline' ? 0 : 1);
+    var alerts = servers.filter(function(server) { return statusOf(server).rank > 0; }).sort(function(a,b) {
+      return statusOf(b).rank - statusOf(a).rank;
     });
     byId('dcAlertBadge').textContent = alerts.length;
     byId('dcAlertList').innerHTML = alerts.length ? alerts.map(function(server) {
       var state = statusOf(server), location = rackLocation(server.rack_number, server.rack_level);
-      return '<button type="button" class="dc-alert-item ' + state.key + '" data-server-id="' + server.id + '"><i></i><div><strong>' + escapeHtml(server.name || physicalIpOf(server)) + '</strong><span>' + escapeHtml(physicalIpOf(server)) + ' · ' + escapeHtml(location.rack) + (location.u ? ' / U' + location.u : '') + '</span></div><b>' + state.label + '</b></button>';
-    }).join('') : '<div class="dc-all-clear"><span>✓</span><strong>运行平稳</strong><small>当前机房暂无警告或报错</small></div>';
+      return '<button type="button" class="dc-alert-item ' + state.key + (state.state === 'severe' ? ' severe' : '') + '" data-server-id="' + server.id + '"><i></i><div><strong>' + escapeHtml(server.name || physicalIpOf(server)) + '</strong><span>' + escapeHtml(physicalIpOf(server)) + ' · ' + escapeHtml(location.rack) + (location.u ? ' / U' + location.u : '') + '</span></div><b>' + escapeHtml(state.label) + '</b></button>';
+    }).join('') : '<div class="dc-all-clear"><strong>当前机房暂无告警</strong></div>';
     byId('dcAlertList').querySelectorAll('.dc-alert-item').forEach(function(button) {
       button.addEventListener('click', function() {
         var server = allServers.find(function(item) { return String(item.id) === button.dataset.serverId; });
@@ -226,10 +233,11 @@
     });
   }
   function renderSummary(servers) {
-    var counts = {normal:0,warning:0,error:0}, mounted = 0;
+    var counts = {normal:0,warning:0,error:0,idle:0}, mounted = 0;
     servers.forEach(function(server) { counts[statusOf(server).key]++; if (server.rack_number) mounted++; });
     var health = servers.length ? Math.round(counts.normal / servers.length * 100) : 0;
     byId('dcNormalCount').textContent = counts.normal; byId('dcWarningCount').textContent = counts.warning; byId('dcErrorCount').textContent = counts.error;
+    byId('dcIdleCount').textContent = counts.idle;
     byId('dcServerCount').textContent = servers.length; byId('dcMountedCount').textContent = mounted; byId('dcUnassignedCount').textContent = servers.length - mounted;
     byId('dcHealthRate').textContent = health; byId('dcHealthGauge').style.setProperty('--health', health * 3.6 + 'deg');
     var active = byId('dcRoomSwitcher').querySelector('button.active span');
@@ -242,13 +250,15 @@
   }
   function showDetail(server) {
     var state = statusOf(server), location = rackLocation(server.rack_number, server.rack_level), panel = byId('dcServerPopover');
-    var status = byId('dcDetailStatus'); status.className = 'dc-detail-status ' + state.key; status.querySelector('span').textContent = state.label;
+    selectedServerId = server.id;
+    var status = byId('dcDetailStatus'); status.className = 'dc-detail-status ' + state.key + (state.state === 'severe' ? ' severe' : ''); status.querySelector('span').textContent = state.label;
     byId('dcDetailName').textContent = server.name || physicalIpOf(server);
     byId('dcDetailAddress').textContent = physicalIpOf(server);
     byId('dcDetailRoom').textContent = roomNames(server).join('、');
     byId('dcDetailRack').textContent = location.rack + (location.u ? ' / U' + location.u : ' / 自动顺位');
     byId('dcDetailType').textContent = server.resource_type || '-';
-    byId('dcDetailLastSeen').textContent = server.last_success || (server.status === 'checking' ? '首次探测中' : '暂无成功记录');
+    byId('dcDetailLastSeen').textContent = (server.monitor ? server.monitor.last_probe : server.last_success) || '—';
+    byId('dcDetailSource').textContent = server.monitor && server.monitor.source === 'monitor' ? '基础监控台' : 'SSH 探测';
     panel.hidden = false;
   }
   function fetchStatus() {
@@ -257,7 +267,7 @@
       if (!response.ok) throw new Error('status ' + response.status); return response.json();
     }).then(function(data) {
       if (disposed) return;
-      var nextServers=data.servers||[],fingerprint=JSON.stringify(nextServers.filter(isPhysicalServer).map(function(server){return [server.id,server.status,server.physical_ip,server.resource_type,server.room_affiliation,server.rack_number,server.rack_level,server.name];}));
+      var nextServers=data.servers||[],fingerprint=JSON.stringify(nextServers.filter(isPhysicalServer).map(function(server){return [server.id,statusOf(server).state,server.physical_ip,server.resource_type,server.room_affiliation,server.rack_number,server.rack_level,server.name];}));
       allServers = nextServers;
       if(fingerprint!==lastStatusFingerprint){
         lastStatusFingerprint=fingerprint;
@@ -265,9 +275,14 @@
         if (!roomStillExists) selectedRoom = '';
         renderView();
       }
+      if (!byId('dcServerPopover').hidden) {
+        var selected = allServers.find(function(server) { return server.id === selectedServerId && isPhysicalServer(server); });
+        if (selected) showDetail(selected);
+        else byId('dcServerPopover').hidden = true;
+      }
       byId('dcUpdatedAt').textContent = '同步于 ' + data.updated_at;
-    }).catch(function() { byId('dcUpdatedAt').textContent = '同步中断，系统将在稍后重试'; })
-      .finally(function() { byId('dcRefreshBtn').classList.remove('loading'); });
+    }).catch(function() { if (!disposed) byId('dcUpdatedAt').textContent = '同步中断，系统将在稍后重试'; })
+      .finally(function() { if (!disposed) byId('dcRefreshBtn').classList.remove('loading'); });
   }
   function toggleFullscreen() {
     if (document.fullscreenElement) document.exitFullscreen();
@@ -462,7 +477,7 @@
     rack.arranged.forEach(function(item) {
       var server=item.server,state=statusOf(server), unitHeight=Math.max(5,7*scale);
       var unitY=innerTop+innerHeight-(item.u/42)*innerHeight-unitHeight/2;
-      var color=state.key==='normal'?'#24c996':state.key==='warning'?'#f0b134':'#ed5b67';
+      var color=state.color;
       context.save(); context.shadowColor=color; context.shadowBlur=state.key==='error'?11:7; context.fillStyle=color;
       roundedRect(context,x+12*scale,unitY,width-24*scale,unitHeight,1.5); context.fill(); context.restore();
       context.fillStyle='rgba(255,255,255,.92)'; context.beginPath(); context.arc(x+17*scale,unitY+unitHeight/2,1.3*scale,0,Math.PI*2); context.fill();
@@ -661,7 +676,7 @@
       context.restore();
       rack.arranged.forEach(function(item){
         var slotRatio=slotCapacity===1?0:(item.slot-1)/(slotCapacity-1);
-        var y=.22+(h-.52)*slotRatio,unitH=Math.min(.072,(h-.52)/Math.max(1,slotCapacity-1)*.82),state=statusOf(item.server),color=state.key==='normal'?'#24c996':state.key==='warning'?'#e9a52a':'#eb5967';
+        var y=.22+(h-.52)*slotRatio,unitH=Math.min(.072,(h-.52)/Math.max(1,slotCapacity-1)*.82),state=statusOf(item.server),color=state.color;
         var unit=[project(worldPoint(model,-w*.36,y,frontZ+.03)),project(worldPoint(model,w*.36,y,frontZ+.03)),project(worldPoint(model,w*.36,y+unitH,frontZ+.03)),project(worldPoint(model,-w*.36,y+unitH,frontZ+.03))];
         var moduleGradient=context.createLinearGradient(unit[0].x,unit[0].y,unit[2].x,unit[2].y);moduleGradient.addColorStop(0,'#214a5d');moduleGradient.addColorStop(.38,'#0a2737');moduleGradient.addColorStop(1,'#041822');
         context.save();context.shadowColor=color;context.shadowBlur=state.key==='error'?9:6;paintPolygon(context,unit,moduleGradient,color,1.05);context.restore();
@@ -686,7 +701,7 @@
       var backGradient=context.createLinearGradient(backDoor[0].x,backDoor[0].y,backDoor[2].x,backDoor[2].y);backGradient.addColorStop(0,'#153c4e');backGradient.addColorStop(.48,'#041824');backGradient.addColorStop(1,'#102f40');
       paintPolygon(context,backDoor,backGradient,'#5498b2',1);
       rack.arranged.forEach(function(item){
-        var slotRatio=(item.slot-1)/(slotCapacity-1),y=.22+(h-.52)*slotRatio,unitH=Math.min(.072,(h-.52)/Math.max(1,slotCapacity-1)*.82),state=statusOf(item.server),color=state.key==='normal'?'#24c996':state.key==='warning'?'#e9a52a':'#eb5967';
+        var slotRatio=(item.slot-1)/(slotCapacity-1),y=.22+(h-.52)*slotRatio,unitH=Math.min(.072,(h-.52)/Math.max(1,slotCapacity-1)*.82),state=statusOf(item.server),color=state.color;
         var rearUnit=[project(worldPoint(model,-w*.36,y,backZ-.018)),project(worldPoint(model,w*.36,y,backZ-.018)),project(worldPoint(model,w*.36,y+unitH,backZ-.018)),project(worldPoint(model,-w*.36,y+unitH,backZ-.018))];
         var rearGradient=context.createLinearGradient(rearUnit[0].x,rearUnit[0].y,rearUnit[2].x,rearUnit[2].y);rearGradient.addColorStop(0,'#173a4a');rearGradient.addColorStop(.5,'#071e2a');rearGradient.addColorStop(1,'#102f3e');
         context.save();context.shadowColor=color;context.shadowBlur=4;paintPolygon(context,rearUnit,rearGradient,color,.85);context.restore();
@@ -706,7 +721,7 @@
       for(var sideGroove=1;sideGroove<9;sideGroove++){var grooveY=.18+(h-.36)*(sideGroove/9),grooveA=project(worldPoint(model,sideX+sideSign*.004,grooveY,-d*.35)),grooveB=project(worldPoint(model,sideX+sideSign*.004,grooveY,d*.35));context.beginPath();context.moveTo(grooveA.x,grooveA.y);context.lineTo(grooveB.x,grooveB.y);context.stroke();}
       context.restore();
       rack.arranged.forEach(function(item){
-        var slotRatio=(item.slot-1)/(slotCapacity-1),y=.22+(h-.52)*slotRatio,unitH=Math.min(.072,(h-.52)/Math.max(1,slotCapacity-1)*.82),state=statusOf(item.server),color=state.key==='normal'?'#24c996':state.key==='warning'?'#e9a52a':'#eb5967';
+        var slotRatio=(item.slot-1)/(slotCapacity-1),y=.22+(h-.52)*slotRatio,unitH=Math.min(.072,(h-.52)/Math.max(1,slotCapacity-1)*.82),state=statusOf(item.server),color=state.color;
         var sideUnit=[project(worldPoint(model,sideX+sideSign*.012,y,-d*.3)),project(worldPoint(model,sideX+sideSign*.012,y,d*.36)),project(worldPoint(model,sideX+sideSign*.012,y+unitH,d*.36)),project(worldPoint(model,sideX+sideSign*.012,y+unitH,-d*.3))];
         var sideUnitGradient=context.createLinearGradient(sideUnit[0].x,sideUnit[0].y,sideUnit[2].x,sideUnit[2].y);sideUnitGradient.addColorStop(0,'#173b4b');sideUnitGradient.addColorStop(.5,'#061b26');sideUnitGradient.addColorStop(1,'#123543');
         context.save();context.shadowColor=color;context.shadowBlur=4;paintPolygon(context,sideUnit,sideUnitGradient,color,.8);context.restore();
@@ -812,11 +827,17 @@
   byId('dcRefreshBtn').addEventListener('click', fetchStatus);
   byId('dcFullscreenBtn').addEventListener('click', toggleFullscreen);
   document.addEventListener('fullscreenchange', syncFullscreen);
-  document.addEventListener('keydown', function(event) { if (event.key === 'Escape') {if(!byId('dcServerPopover').hidden)byId('dcServerPopover').hidden=true;else if(savedView)leaveFocus();} });
+  function handleEscape(event) {
+    if (event.key !== 'Escape') return;
+    var popover = byId('dcServerPopover');
+    if (!popover.hidden) popover.hidden = true;
+    else if (savedView) leaveFocus();
+  }
+  document.addEventListener('keydown', handleEscape);
   document.addEventListener('lingtu:before-unmount', function cleanup() {
     disposed = true; clearInterval(clockTimer); clearInterval(statusTimer); if (sceneFrame) cancelAnimationFrame(sceneFrame); document.removeEventListener('fullscreenchange', syncFullscreen);
+    document.removeEventListener('keydown', handleEscape);
   }, {once:true});
   setupSceneControls(); applySceneView(); drawScene();
-  var healthRefreshMs=Math.max(60000,Number(byId('dataCenterWall').dataset.healthInterval||300)*1000);
-  updateClock(); clockTimer = setInterval(updateClock, 1000); fetchStatus(); statusTimer = setInterval(fetchStatus, healthRefreshMs);
+  updateClock(); clockTimer = setInterval(updateClock, 1000); fetchStatus(); statusTimer = setInterval(fetchStatus, 15000);
 }());

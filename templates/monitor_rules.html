@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header monitor-page-header">
+  <div>
+    <h1 class="page-title">服务器阈值规则</h1>
+    <p class="page-subtitle">为多台服务器统一设置资源阈值。每台服务器在每个告警级别可加入一条规则。</p>
+  </div>
+  <div class="monitor-actions">
+    <a class="btn btn-outline" href="{{ url_for('monitor_page', category='servers') }}">返回服务器监控</a>
+    <a class="btn btn-primary" href="{{ url_for('monitor_rule_config') }}">新建阈值规则</a>
+  </div>
+</div>
+<section class="card">
+  <div class="card-body table-responsive">
+    <table class="table align-middle monitor-table">
+      <thead><tr><th>规则名称</th><th>告警级别</th><th>资源阈值</th><th>关联服务器</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for rule in rules %}
+        <tr>
+          <td><strong>{{ rule.name }}</strong></td>
+          <td><span class="monitor-state {{ rule.severity }}">{{ levels[rule.severity] }}</span></td>
+          <td>
+            {% for metric, label in resource_labels.items() %}
+              {% set threshold = rule[metric ~ '_threshold'] %}
+              {% if threshold is not none %}<div>{{ label }}{% if metric == 'disk' %} · {{ rule.disk_path or '所有文件系统' }}{% endif %} ≥ {{ '%g'|format(threshold) }}%</div>{% endif %}
+            {% endfor %}
+            {% if rule.connectivity %}<div>{{ rule.connectivity|upper }} 连通性{% if rule.connectivity_port %} · {{ rule.connectivity_port }}{% endif %}{% if rule.latency_threshold is not none %} · ≥ {{ '%g'|format(rule.latency_threshold) }} ms{% endif %}</div>{% endif %}
+          </td>
+          <td>{{ members[rule.id]|length }} 台
+            {% if members[rule.id] %}
+              <details><summary>查看服务器</summary><ul>{% for asset in members[rule.id] %}<li>{{ asset.name }} {% if asset.ip %}<code>{{ asset.ip }}</code>{% endif %}</li>{% endfor %}</ul></details>
+            {% endif %}
+          </td>
+          <td><div class="monitor-actions">
+            <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_rule_config', edit=rule.id) }}">编辑规则</a>
+            <form method="post" action="{{ url_for('api_monitor_resource_rule') }}" data-monitor-form data-confirm="删除「{{ rule.name }}」并停止该规则的检查？历史故障记录将保留。">
+              <input type="hidden" name="action" value="delete">
+              <input type="hidden" name="rule_id" value="{{ rule.id }}">
+              <input type="hidden" name="revision" value="{{ rule.revision }}">
+              <button type="submit" class="btn btn-outline btn-sm monitor-delete-rule">删除</button>
+            </form>
+          </div></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="monitor-empty">暂无阈值规则。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

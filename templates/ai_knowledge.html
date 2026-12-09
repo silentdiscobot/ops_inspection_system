@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <h1 class="page-title">AI知识库</h1>
+</div>
+{% if ai_config.enabled %}
+<section class="card" id="knowledgePage">
+  <div class="card-header knowledge-toolbar">
+    <form id="knowledgeSearch" class="knowledge-actions" role="search">
+      <input name="q" type="search" class="form-control" maxlength="160" aria-label="搜索标题、标签或正文" placeholder="搜索标题、标签或正文">
+      <button class="btn btn-secondary" type="submit">搜索</button>
+      <label class="knowledge-archive-filter"><input name="archived" type="checkbox"> 我的归档</label>
+    </form>
+    <button class="btn btn-primary" type="button" id="knowledgeUpload">上传文档</button>
+  </div>
+  <div class="card-body">
+    <p id="knowledgePageStatus" role="status"></p>
+    <div class="table-responsive">
+      <table class="table">
+        <thead><tr><th>标题</th><th>标签</th><th>来源</th><th>可见范围</th><th>更新时间（UTC）</th></tr></thead>
+        <tbody id="knowledgeRows"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+<dialog id="knowledgeEditor" class="knowledge-dialog knowledge-editor" aria-labelledby="knowledgeEditorTitle">
+  <form class="knowledge-form" id="knowledgeEditorForm">
+    <header class="knowledge-editor-header">
+      <h2 id="knowledgeEditorTitle">文档</h2>
+    </header>
+    <div class="knowledge-editor-body">
+      <div id="knowledgeFileGroup">
+        <input name="file" type="file" accept=".pdf,.xlsx,.docx,.md,.txt" hidden>
+        <button type="button" id="knowledgeDropzone" class="knowledge-dropzone" aria-describedby="knowledgeFileHelp">
+          <span id="knowledgeFileName">选择文件或拖到这里</span>
+          <span id="knowledgeFileAction" class="knowledge-file-action" hidden>更换文件</span>
+        </button>
+        <p id="knowledgeFileHelp" class="ai-meta">PDF（含文字层）、Excel（.xlsx）、DOCX、Markdown、UTF-8 TXT，最大 5 MB</p>
+        <p id="knowledgeFileStatus" class="knowledge-status" role="status"></p>
+      </div>
+      <div id="knowledgeFields" class="knowledge-editor-fields">
+        <label class="knowledge-field-wide">标题 <input name="title" class="form-control" maxlength="160" required></label>
+        <label>标签 <input name="tags" class="form-control" maxlength="200" placeholder="例如：巡检、磁盘"></label>
+        <label>可见范围
+          <select name="visibility" class="form-select">
+            <option value="private">仅自己</option>
+            <option value="shared" {% if current_user.role != 'admin' %}disabled{% endif %}>团队共享</option>
+          </select>
+        </label>
+        <label class="knowledge-field-wide">
+          <span class="knowledge-preview-label">
+            <span id="knowledgeBodyLabel">正文</span>
+            <span id="knowledgeBodyCount" class="ai-meta"></span>
+          </span>
+          <textarea name="body" class="form-control" rows="10" maxlength="100000" required></textarea>
+        </label>
+      </div>
+      <div id="knowledgeOrigin" class="knowledge-actions"></div>
+    </div>
+    <footer class="knowledge-editor-footer">
+      <p id="knowledgeEditorStatus" class="knowledge-status" role="status"></p>
+      <div class="knowledge-actions">
+        <button type="button" class="btn btn-secondary" id="knowledgeClose">关闭</button>
+        <button type="button" class="btn btn-secondary" id="knowledgeArchive" hidden>归档</button>
+        <button type="submit" class="btn btn-primary" id="knowledgeSave">保存</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+{% else %}
+<p>AI 智能运维功能已关闭。</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script src="/static/ai-knowledge.js?v=3"></script>
+{% endblock %}

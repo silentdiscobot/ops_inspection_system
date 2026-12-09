@@ -3,8 +3,14 @@
   var meta = document.querySelector('meta[name="csrf-token"]');
   if (!meta) return;
   var token = meta.getAttribute('content');
+  function redirectToLogin(reason) {
+    if (reason === 'replaced' || reason === 'expired') {
+      window.location.replace(reason === 'replaced' ? '/login?replaced=1' : '/login');
+    }
+  }
   if (window.axios) {
     window.axios.defaults.headers.common['X-CSRFToken'] = token;
+    window.axios.defaults.onLoginRequired = redirectToLogin;
   }
   if (window.fetch) {
     var originalFetch = window.fetch;
@@ -16,7 +22,10 @@
         headers.set('X-CSRFToken', token);
         requestOptions.headers = headers;
       }
-      return originalFetch.call(window, input, requestOptions);
+      return originalFetch.call(window, input, requestOptions).then(function(response) {
+        if (response.status === 401) redirectToLogin(response.headers.get('X-Login-Required'));
+        return response;
+      });
     };
   }
 })();

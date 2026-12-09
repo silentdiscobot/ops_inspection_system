@@ -1,56 +1,89 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="page-header">
-  <h1 class="page-title" style="cursor: pointer;" onclick="showSidebar()">灵兔洞察系统</h1>
-  <p class="page-subtitle">统一管理服务器资产，自动执行日常巡检，生成标准化报告</p>
+  <h1 class="page-title">灵兔洞察系统</h1>
 </div>
-
-<div class="hero-section">
-  <h1>欢迎您！{{ current_user.display_name or current_user.username }}</h1>
-  <p class="lead">{{ ["一万年太久，只争朝夕！", "星星之火，可以燎原！", "从群众中来，到群众中去！", "虚心使人进步，骄傲使人落后！", "不管风吹浪打，胜似闲庭信步！"] | random }}</p>
-  {% if can_access('/dashboard/server-status') %}<a href="/dashboard/server-status" class="btn btn-primary btn-lg">
-    全景感知
-  </a>{% endif %}
+<div class="home-dashboard">
+{% set shortcuts = [
+  ('/dashboard/data-center', '机房机柜视图', '▦'),
+  ('/servers', '服务器列表', '▤'),
+  ('/reports', '历史报告单', '≡'),
+  ('/ai/insights', '巡检解读', '✧'),
+  ('/ai/chat', 'AI会话', '⋯'),
+  ('/ai/knowledge', 'AI知识库', '▥'),
+  ('/resource-changes', '资源变更表', '⇄'),
+  ('/services', '服务信息表', '☷')
+] %}
+{% set allowed_shortcuts = [] %}
+{% for path, title, icon in shortcuts if can_access(path) %}
+  {% set _ = allowed_shortcuts.append((path, title, icon)) %}
+{% endfor %}
+<div class="home-showcase">
+{% set rabbit_poses = ['01-debugging', '02-resolved', '03-greeting', '04-carrying-server'] %}
+<div class="home-rabbit">
+  <section class="home-rabbit-briefing" aria-labelledby="homeRabbitTitle">
+    <h2 id="homeRabbitTitle">灵兔简报</h2>
+    <p><strong><span data-rabbit-greeting>你好</span>，{{ current_user.display_name or current_user.username }}！</strong></p>
+    <p data-rabbit-date-line hidden>今天是 <time data-rabbit-date></time>。</p>
+    {% if tasks %}
+    {% set pending_total = tasks.values() | sum %}
+    <p role="status">
+      <span data-rabbit-pending{% if not pending_total %} hidden{% endif %}>目前还有 <strong class="home-rabbit-pending-total"><span data-rabbit-pending-count>{{ pending_total }}</span> 项待处理</strong>。</span>
+      <span data-rabbit-empty{% if pending_total %} hidden{% endif %}>目前没有待处理事项，辛苦啦！</span>
+    </p>
+    {% else %}
+    <p>当前没有可查看的待办事项。</p>
+    {% endif %}
+  </section>
+  <div class="home-rabbit-stage" aria-hidden="true" data-rabbit-animations='{{ rabbit_poses | tojson }}'
+       data-rabbit-asset-base="{{ url_for('static', filename='images/home-mascot/') }}">
+    <img class="home-rabbit-character" src="{{ url_for('static', filename='images/home-mascot/01-debugging.png') }}"
+         alt="" width="404" height="494">
+  </div>
 </div>
-
-<div class="feature-grid">
-  {% if can_access('/dashboard/server-status') %}<a href="/dashboard/server-status" class="feature-card-link">
-    <div class="feature-card">
-      <div class="feature-icon">◈</div>
-      <div class="feature-title">可视化大屏</div>
-      <div class="feature-desc">全景感知服务器在线状态，异常节点一目了然</div>
-    </div>
-  </a>{% endif %}
-  {% if can_access('/servers') %}<a href="/servers" class="feature-card-link">
-    <div class="feature-card">
-      <div class="feature-icon" style="font-size: 1.5rem;">🖥️</div>
-      <div class="feature-title">资源总览表</div>
-      <div class="feature-desc">按环境管理服务器资产，密码AES加密存储</div>
-    </div>
-  </a>{% endif %}
-  
-  {% if can_access('/inspect') %}<a href="/inspect" class="feature-card-link">
-    <div class="feature-card">
-      <div class="feature-icon" style="font-size: 1.5rem;">🔍</div>
-      <div class="feature-title">服务器巡检</div>
-      <div class="feature-desc">自动检查CPU、内存、磁盘使用情况</div>
-    </div>
-  </a>{% endif %}
-  
-  {% if can_access('/reports') %}<a href="/reports" class="feature-card-link">
-    <div class="feature-card">
-      <div class="feature-icon" style="font-size: 1.5rem;">📊</div>
-      <div class="feature-title">报告导出</div>
-      <div class="feature-desc">生成Excel/PDF格式巡检报告，便于存档分析</div>
-    </div>
-  </a>{% endif %}
-
-  {% if can_access('/ai') %}<a href="/ai" class="feature-card-link">
-    <div class="feature-card">
-      <div class="feature-icon"><img src="/static/images/logo-robot.png" alt="" class="ai-logo-icon" aria-hidden="true"></div>
-      <div class="feature-title">AI智能运维</div>
-      <div class="feature-desc">用一句话驱动巡检排障，改动的操作先人工确认</div>
-    </div>
-  </a>{% endif %}
+{% if allowed_shortcuts %}
+<nav class="home-shortcuts" aria-label="常用入口">
+  <ul class="home-shortcut-list">
+    {% for path, title, icon in allowed_shortcuts %}
+    <li style="--orbit-phase: {{ loop.index0 / loop.length }}"><a href="{{ path }}">
+      <span class="home-shortcut-icon" aria-hidden="true">{{ icon }}</span>
+      <span>{{ title }}</span>
+    </a></li>
+    {% endfor %}
+  </ul>
+</nav>
+{% endif %}
 </div>
+<div class="home-bottom">
+{% if tasks %}
+<section class="home-task-section" aria-labelledby="homeTasksTitle" data-home-tasks="{{ url_for('api_home_tasks') }}">
+  <h2 class="home-tasks-title" id="homeTasksTitle">待办事项</h2>
+  <div class="home-task-grid">
+    {% if 'monitor' in tasks %}
+    <a class="home-task-card home-task-monitor{% if tasks.monitor %} has-tasks{% endif %}"
+       href="{{ url_for('monitor_incidents_page', state='pending') }}">
+      <span class="home-task-icon" aria-hidden="true">!</span>
+      <span class="home-task-title">监控故障待办</span>
+      <span class="home-task-total"><strong data-task-count="monitor" aria-live="polite">{{ tasks.monitor }}</strong> 条待处理</span>
+      <span class="home-task-arrow" aria-hidden="true">→</span>
+    </a>
+    {% endif %}
+    {% if 'resource' in tasks %}
+    <a class="home-task-card home-task-resource{% if tasks.resource %} has-tasks{% endif %}"
+       href="{{ url_for('resource_changes_page', _anchor='resourcePendingSection') }}">
+      <span class="home-task-icon" aria-hidden="true">⇄</span>
+      <span class="home-task-title">资源变更待确认</span>
+      <span class="home-task-total"><strong data-task-count="resource" aria-live="polite">{{ tasks.resource }}</strong> 项待处理</span>
+      <span class="home-task-arrow" aria-hidden="true">→</span>
+    </a>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+<p class="home-tagline">{{ ["一万年太久，只争朝夕！", "星星之火，可以燎原！", "从群众中来，到群众中去！", "虚心使人进步，骄傲使人落后！", "不管风吹浪打，胜似闲庭信步！"] | random }}</p>
+</div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/home-tasks.js?v=7"></script>
 {% endblock %}

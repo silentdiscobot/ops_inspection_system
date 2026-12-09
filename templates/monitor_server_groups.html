@@ -1,0 +1,57 @@
+<div class="card-body monitor-server-list">
+  {% if rows %}
+    <div class="monitor-server-summary monitor-server-columns" aria-hidden="true">
+      <span>服务器</span><span>阈值规则</span><span>状态</span><span>最近探测</span><span></span><span>操作</span>
+    </div>
+    {% for server in rows %}
+      {% set asset = servers.get(server.asset_id) %}
+      <div class="monitor-server-row">
+      <details class="monitor-server" data-monitor-server="{{ server.asset_id }}"{% if selected == 'alert' or selected in levels %} open{% endif %}>
+        <summary class="monitor-server-summary">
+          <span class="monitor-server-identity">
+            <strong>{{ asset.name if asset else '服务器 #' ~ server.asset_id }}</strong>
+            {% if asset %}<code>{{ asset.ip }}</code>{% endif %}
+          </span>
+          <span class="monitor-server-rule">
+            {% if server.rules %}
+              {% for value, severity in levels.items() %}
+                {% if value in server.rules %}<small>{{ severity }} · {{ server.rules[value].rule_name }}</small>{% endif %}
+              {% endfor %}
+            {% else %}独立检查{% endif %}
+          </span>
+          <span class="monitor-server-status">
+            <span class="monitor-state {{ server.state }}">{{ states[server.state] }}</span>
+          </span>
+          <span class="monitor-server-time">{{ stamp(server.last_probe) }}</span>
+          <span class="monitor-server-detail-toggle">{{ server.checks|length }} 项 <span aria-hidden="true">▾</span></span>
+        </summary>
+        <div class="monitor-server-details">
+          {% if server.rules %}
+            <div class="monitor-actions monitor-server-rule-actions">
+              {% for value, severity in levels.items() %}
+                {% if value in server.rules %}<a class="btn btn-outline btn-sm" href="{{ url_for('monitor_rule_config', edit=server.rules[value].rule_id) }}">编辑{{ severity }}规则</a>{% endif %}
+              {% endfor %}
+            </div>
+          {% endif %}
+          {% with checks=server.checks, per_server=true %}
+            {% include "monitor_check_table.html" %}
+          {% endwith %}
+        </div>
+      </details>
+      {% if asset %}
+      <form class="monitor-server-pause" data-monitor-form method="post" action="{{ url_for('api_monitor_config', category=category) }}">
+        <input type="hidden" name="action" value="pause_server">
+        <input type="hidden" name="asset_id" value="{{ server.asset_id }}">
+        <input type="hidden" name="paused" value="{{ '0' if server.state == 'paused' else '1' }}">
+        <input type="hidden" name="q" value="{{ keyword }}">
+        <input type="hidden" name="state" value="{{ selected }}">
+        <input type="hidden" name="rule_level" value="{{ rule_level }}">
+        <button class="btn btn-outline btn-sm" type="submit">{{ '恢复监控' if server.state == 'paused' else '暂停监控' }}</button>
+      </form>
+      {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <p class="monitor-empty">{{ '当前状态下暂无服务器。' if selected else '暂无监控服务器。可在阈值规则中添加服务器。' }}</p>
+  {% endif %}
+</div>

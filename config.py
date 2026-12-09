@@ -199,6 +199,7 @@ AI_BASE_URL = os.environ.get("OPS_AI_BASE_URL", "").strip()
 AI_API_KEY = os.environ.get("OPS_AI_API_KEY", "").strip()
 AI_MODEL = os.environ.get("OPS_AI_MODEL", "").strip()
 AI_ALLOW_CLOUD = _env_flag("OPS_AI_ALLOW_CLOUD", True)
+AI_KNOWLEDGE_ALLOW_CLOUD = _env_flag("OPS_AI_KNOWLEDGE_ALLOW_CLOUD", False)
 
 AI_CONNECT_TIMEOUT = _env_int("OPS_AI_CONNECT_TIMEOUT", 10, 1, 120)
 AI_TIMEOUT = _env_int("OPS_AI_TIMEOUT", 120, 5, 1800)

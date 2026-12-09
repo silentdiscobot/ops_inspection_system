@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from functools import wraps
 from role_policy import ROLE_LABELS, normalize_role, can_access
-from flask import Flask, render_template, request, jsonify, send_file, session, redirect, url_for, make_response
+from flask import Flask, abort, render_template, request, jsonify, send_file, session, redirect, url_for, make_response
 from flask_socketio import SocketIO
 from werkzeug.serving import WSGIRequestHandler
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -16,11 +16,14 @@ from disk_audit import compare_disk, split_findings
 from report_excel import generate_excel_report
 from captcha_utils import generate_captcha, generate_captcha_image
 import ai_service
+import ai_knowledge
 import ai_tools
 import ai_client
 import ai_codex_tools
 import config
 import models
+import monitoring
+import monitor_channels
 import service_discovery
 import resource_audit
 from resource_history_excel import build_resource_history_excel
@@ -292,7 +295,8 @@ def inject_user():
     """向模板注入当前用户信息"""
     user = CurrentUser().from_session()
     return {'current_user': user, 'csrf_token': session.get('csrf_token', ''),
-            'can_access': lambda path: can_access(session.get('role'), path)}
+            'can_access': lambda path: can_access(session.get('role'), path),
+            'monitor_available': 'api_monitor_pending' in app.view_functions}
 
 
 SERVICE_STATUS_CLASSES = {
@@ -309,16 +313,24 @@ def inject_service_helpers():
 
 @app.before_request
 def enforce_request_security():
+    if request.endpoint == 'static':
+        return
     if 'username' in session:
-        # Roles in signed cookies can outlive account deletion or demotion.
-        current_account = get_user(session['username'])
-        if not current_account:
+        current_account = models.get_login_account(session['username'])
+        token = session.get('login_token')
+        if not current_account or not token or token != current_account['token']:
             session.clear()
-            if request.path.startswith('/api/'):
-                return jsonify({'success': False, 'message': '登录已失效，请重新登录'}), 401
-            return redirect(url_for('login_page'))
+            if request.endpoint != 'api_captcha':
+                replaced = bool(current_account and token and current_account['token'])
+                if request.path.startswith('/api/'):
+                    message = '账号已在其他浏览器或设备登录，请重新登录' if replaced else '登录已失效，请重新登录'
+                    return jsonify({'success': False, 'ok': False, 'message': message}), 401, {
+                        'X-Login-Required': 'replaced' if replaced else 'expired',
+                    }
+                return redirect(url_for('login_page', replaced=1) if replaced else url_for('login_page'))
+    if 'username' in session:
         session['role'] = normalize_role(current_account['role'])
-        if not can_access(session['role'], request.path, request.method) and request.endpoint != 'static':
+        if not can_access(session['role'], request.path, request.method):
             return jsonify({'success': False, 'message': '权限不足'}), 403
         now = time.time()
         last_activity_at = float(session.get('last_activity_at', now))
@@ -338,6 +350,8 @@ def enforce_request_security():
             return jsonify({'success': False, 'ok': False, 'message': 'CSRF 校验失败'}), 403
 
     if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and request.is_json:
+        if request.endpoint in {'api_ai_knowledge', 'api_ai_knowledge_document'}:
+            request.max_content_length = 1024 * 1024
         payload = request.get_json()
         if not isinstance(payload, dict):
             return jsonify({'success': False, 'ok': False, 'message': 'JSON 请求体必须是对象'}), 400
@@ -395,7 +409,7 @@ init_default_admin()
 def login_page():
     if 'username' in session:
         return redirect(url_for('index'))
-    return render_template("login.html")
+    return render_template("login.html", session_replaced=request.args.get('replaced') == '1')
 
 @app.route("/api/captcha")
 def api_captcha():
@@ -443,21 +457,26 @@ def api_login():
         _record_login_failure(username)
         return jsonify({'success': False, 'message': '用户名或密码错误'})
 
-    if is_legacy:
-        from models import update_user_password
-        update_user_password(username, hash_password(password))
+    token = secrets.token_urlsafe(32)
+    upgraded_password = hash_password(password) if is_legacy else None
+    if not models.replace_login_session(user, token, upgraded_password):
+        return jsonify({'success': False, 'message': '账号信息已变更，请重试'}), 409
     
     _clear_login_failures(username)
     # 使用浏览器会话 Cookie；关闭浏览器后必须重新登录。
+    session.clear()
     session.permanent = False
     now = time.time()
     session['last_activity_at'] = now
     session['username'] = user['username']
     session['role'] = normalize_role(user['role'])
+    session['login_token'] = token
     return jsonify({'success': True, 'message': '登录成功', 'role': normalize_role(user['role'])})
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
+    if 'username' in session:
+        models.revoke_login_session(session['username'], session['login_token'])
     session.clear()
     return jsonify({'success': True})
 
@@ -614,11 +633,28 @@ def api_user_detail(user_id):
             return jsonify({'success': False, 'message': '无法删除系统默认用户或用户不存在'})
 
 # ---------------- Page Routes ----------------
+def home_task_counts():
+    role = session.get("role")
+    counts = {}
+    if can_access(role, "/ai/monitor-incidents"):
+        counts["monitor"] = monitoring.pending_count()
+    if can_access(role, "/resource-changes"):
+        counts["resource"] = models.count_open_resource_change_events()
+    return counts
+
+
 @app.route("/")
 @no_cache
 @login_required
 def index():
-    return render_template("index.html")
+    return render_template("index.html", tasks=home_task_counts())
+
+
+@app.get("/api/home/tasks")
+@no_cache
+@login_required
+def api_home_tasks():
+    return jsonify(home_task_counts())
 
 @app.route("/inspect")
 @no_cache
@@ -833,7 +869,6 @@ def server_runtime_page():
     return render_template(
         "dashboard.html",
         server_health_interval=SERVER_HEALTH_INTERVAL,
-        server_offline_after=SERVER_OFFLINE_AFTER,
         server_offline_minutes=max(1, round(SERVER_OFFLINE_AFTER / 60)),
     )
 
@@ -844,11 +879,7 @@ def server_runtime_page():
 @role_required(['admin', 'operator'])
 def data_center_dashboard_page():
     start_server_health_monitor()
-    return render_template(
-        "data_center_dashboard.html",
-        server_health_interval=SERVER_HEALTH_INTERVAL,
-        server_offline_minutes=max(1, round(SERVER_OFFLINE_AFTER / 60)),
-    )
+    return render_template("data_center_dashboard.html")
 
 @app.route("/reports")
 @no_cache
@@ -2211,7 +2242,8 @@ def _probe_server_health(server):
 
 
 def refresh_server_health():
-    servers = list_servers()
+    monitored = monitoring.monitored_server_ids()
+    servers = [server for server in list_servers() if server['id'] not in monitored]
     now = time.time()
     active_ids = {server['id'] for server in servers}
     with _server_health_lock:
@@ -2313,6 +2345,16 @@ def start_server_hardware_monitor():
         return _server_hardware_thread
 
 
+DASHBOARD_MONITOR_TONES = {
+    'healthy': 'normal', 'warning': 'warning', 'observing': 'warning', 'stale': 'warning',
+    'severe': 'error', 'critical': 'error', 'alert': 'error',
+    'paused': 'idle', 'waiting': 'idle',
+}
+DASHBOARD_SSH_STATUS = {
+    'online': ('正常', 'normal'), 'offline': ('掉线', 'error'), 'checking': ('探测中', 'idle'),
+}
+
+
 @app.route("/api/dashboard/status", methods=["GET"])
 @no_cache
 @login_required
@@ -2322,6 +2364,7 @@ def api_dashboard_status():
     servers = list_servers()
     now = time.time()
     items = []
+    monitored = {group['asset_id']: group for group in monitoring.group_server_checks(monitoring.read_checks("server"))}
     with _server_health_lock:
         states = {key: dict(value) for key, value in _server_health.items()}
     for server in servers:
@@ -2334,6 +2377,18 @@ def api_dashboard_status():
             status = 'offline'
         else:
             status = 'checking'
+        group = monitored.get(server['id'])
+        if group:
+            monitor_state = group['state']
+            label = monitoring.SERVER_STATES[monitor_state]
+            tone = DASHBOARD_MONITOR_TONES[monitor_state]
+            last_probe = group['last_probe']
+            source = 'monitor'
+        else:
+            monitor_state = status
+            label, tone = DASHBOARD_SSH_STATUS[status]
+            last_probe = state.get('last_check')
+            source = 'ssh'
         items.append({
             'id': server['id'], 'ip': server['ip'], 'port': server['port'],
             'name': server.get('name') or server['ip'],
@@ -2347,6 +2402,8 @@ def api_dashboard_status():
             'physical_ip': server.get('physical_ip') or '',
             'status': status, 'checking': bool(state.get('checking')),
             'last_success': datetime.fromtimestamp(last_success).strftime('%Y-%m-%d %H:%M:%S') if last_success else None,
+            'monitor': {'state': monitor_state, 'label': label, 'tone': tone, 'source': source,
+                        'last_probe': monitoring.timestamp(last_probe) if last_probe else None},
         })
     counts = {key: sum(1 for item in items if item['status'] == key) for key in ('online', 'offline', 'checking')}
     return jsonify({'servers': items, 'counts': counts, 'total': len(items),
@@ -3145,7 +3202,7 @@ def ai_api(f):
     def wrapper(*args, **kwargs):
         try:
             return f(*args, **kwargs)
-        except ai_service.AiServiceError as exc:
+        except (ai_service.AiServiceError, ai_knowledge.KnowledgeError) as exc:
             return jsonify({'ok': False, 'success': False, 'message': str(exc)}), exc.status
     return wrapper
 
@@ -3315,7 +3372,120 @@ def _ai_page_config(page='chat'):
 @role_required(['admin', 'operator'])
 def ai_page():
     """AI 会话工作台。"""
-    return render_template("ai.html", ai_config=_ai_page_config('chat'))
+    ai_config = _ai_page_config('chat')
+    if 'incident' not in request.args:
+        return render_template("ai.html", ai_config=ai_config)
+    if not can_access(session.get('role'), "/ai/monitor-incidents"):
+        abort(403)
+    incident_id = request.args.get('incident', type=int)
+    if incident_id is None or not 0 < incident_id < 2**63:
+        abort(404)
+    detail = monitoring.incident_detail(incident_id)
+    if detail is None:
+        abort(404)
+    return render_template("ai.html", ai_config=ai_config, monitor_incident_id=incident_id,
+                           monitor_chat_draft=monitoring.incident_chat_draft(detail) if ai_config['enabled'] else "")
+
+
+@app.get("/ai/knowledge")
+@no_cache
+@login_required
+@role_required(['admin', 'operator'])
+def ai_knowledge_page():
+    return render_template("ai_knowledge.html", ai_config=_ai_page_config('knowledge'))
+
+
+def _knowledge_json():
+    request.max_content_length = 1024 * 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ai_knowledge.KnowledgeError("请求正文必须为 JSON 对象")
+    return data
+
+
+@app.route("/api/ai/knowledge", methods=["GET", "POST"])
+@no_cache
+@login_required
+@role_required(['admin', 'operator'])
+@ai_api
+def api_ai_knowledge():
+    ai_service.require_enabled()
+    username, role = _ai_actor()
+    if request.method == "GET":
+        documents = ai_knowledge.list_documents(
+            username, request.args.get("q", "").strip()[:160], request.args.get("archived") == "1")
+        return jsonify(ok=True, documents=documents)
+
+    if request.mimetype == "multipart/form-data":
+        request.max_content_length = ai_knowledge.MAX_UPLOAD + 1024 * 1024
+        upload = request.files.get("file")
+        if not upload:
+            raise ai_knowledge.KnowledgeError("请选择上传文件")
+        filename, raw, body = ai_knowledge.parse_upload(upload)
+        title = os.path.splitext(filename)[0][:160]
+        if request.form.get("preview") == "1":
+            return jsonify(ok=True, title=title, body=body)
+        values = dict(request.form)
+        values.setdefault("title", title)
+        values.setdefault("body", body)
+        document_id = ai_knowledge.save(values, username, role, upload=(filename, raw))
+        action = "ai_knowledge_upload"
+    else:
+        values = _knowledge_json()
+        message_id = values.get("message_id")
+        if type(message_id) is not int or not 0 < message_id < 2**63:
+            raise ai_knowledge.KnowledgeError("缺少有效的来源消息")
+        message = models.get_ai_message(message_id)
+        if not message or message["role"] != "assistant" or message["status"] != "done":
+            raise ai_knowledge.KnowledgeError("仅可保存已完成的 AI 回复", 404)
+        conversation = models.get_ai_conversation(message["conversation_id"])
+        if not conversation or conversation["username"] != username:
+            raise ai_knowledge.KnowledgeError("来源消息不存在或无权访问", 404)
+        values.setdefault("title", (conversation["title"] or "AI 会话回复")[:160])
+        values.setdefault("body", message["content"])
+        document_id = ai_knowledge.save(values, username, role,
+                                         source=(conversation["id"], message_id))
+        action = "ai_knowledge_save_reply"
+    models.record_audit(username, action, result="success", target_type="ai_knowledge",
+                        target_id=document_id)
+    return jsonify(ok=True, id=document_id), 201
+
+
+@app.route("/api/ai/knowledge/<int:document_id>", methods=["GET", "PUT"])
+@no_cache
+@login_required
+@role_required(['admin', 'operator'])
+@ai_api
+def api_ai_knowledge_document(document_id):
+    ai_service.require_enabled()
+    username, role = _ai_actor()
+    if request.method == "PUT":
+        ai_knowledge.update(document_id, _knowledge_json(), username, role)
+        models.record_audit(username, "ai_knowledge_update", result="success",
+                            target_type="ai_knowledge", target_id=document_id)
+    document = ai_knowledge.get_document(document_id, username)
+    document.pop("attachment_token")
+    if not document["editable"]:
+        document.pop("source_conversation_id")
+        document.pop("source_message_id")
+    document["editable"] = bool(document["editable"])
+    return jsonify(ok=True, document=document)
+
+
+@app.get("/api/ai/knowledge/<int:document_id>/attachment")
+@no_cache
+@login_required
+@role_required(['admin', 'operator'])
+@ai_api
+def api_ai_knowledge_attachment(document_id):
+    ai_service.require_enabled()
+    username, _ = _ai_actor()
+    document = ai_knowledge.get_document(document_id, username)
+    token = document["attachment_token"]
+    if not token or not ai_knowledge.attachment_path(token).is_file():
+        raise ai_knowledge.KnowledgeError("原附件不存在", 404)
+    return send_file(ai_knowledge.attachment_path(token), as_attachment=True,
+                     download_name=document["filename"], mimetype="application/octet-stream")
 
 
 @app.route("/ai/models")
@@ -3774,13 +3944,17 @@ def api_ai_conversation_messages(conversation_id):
 
     if request.method == "GET":
         rows = list_ai_messages(conversation_id)
+        sources = ai_knowledge.conversation_sources(conversation_id)
+        if conversation['username'] != username:
+            rows = [row for row in rows if row['id'] not in sources]
         return jsonify({
             'ok': True,
             'conversation': {'id': conversation['id'], 'title': conversation.get('title') or '',
                              'provider_id': conversation.get('provider_id'),
                              'model': conversation.get('model') or '',
                              'username': conversation.get('username') or ''},
-            'messages': [_ai_message_public(row) for row in rows],
+            'messages': [dict(_ai_message_public(row), knowledge_sources=sources.get(row['id'], []))
+                         for row in rows],
             'actions': ai_service.list_actions(conversation_id, username, role),
             'active_stream_id': ai_service.active_stream_for(conversation_id, username, role),
         })
@@ -3789,7 +3963,7 @@ def api_ai_conversation_messages(conversation_id):
     result = ai_service.start_chat(
         conversation_id, data.get('content') or '', username, role,
         provider_id=data.get('provider_id'), client_ip=_ai_client_ip(),
-        access_mode=data.get('access_mode'))
+        access_mode=data.get('access_mode'), knowledge=data.get('knowledge'))
     result['conversation_title'] = conversation.get('title') or ''
     return jsonify(result)
 
@@ -4387,6 +4561,282 @@ def start_scheduler():
         logger.info("定时任务调度器已启动（线程模式）")
         return _scheduler_thread
 
+MONITOR_CATEGORIES = {"servers": "server", "services": "service"}
+
+
+def monitor_asset_names(kind):
+    if kind == "server":
+        return {server_id: f"{asset['name']} · {asset['ip']}" for server_id, asset in monitor_server_identity().items()}
+    return {asset["id"]: asset.get("name") or asset.get("ip") or str(asset["id"]) for asset in list_services()}
+
+
+def monitor_server_identity():
+    return {server["id"]: {"name": server.get("name") or f"服务器 #{server['id']}", "ip": server["ip"]}
+            for server in list_servers()}
+
+
+@app.get("/monitor")
+@login_required
+@role_required(["admin"])
+def monitor_home():
+    return redirect(url_for("monitor_page", category="servers"))
+
+
+@app.get("/monitor/<category>")
+@login_required
+@role_required(["admin"])
+def monitor_page(category):
+    kind = MONITOR_CATEGORIES.get(category)
+    if not kind:
+        abort(404)
+    edit_id = request.args.get("edit", type=int)
+    if edit_id is not None:
+        return redirect(url_for("monitor_config_page", category=category, edit=edit_id, state=request.args.get("state")))
+    checks = monitoring.read_checks(kind)
+    rows = monitoring.group_server_checks(checks) if kind == "server" else checks
+    states = {"healthy": "正常", "alert": "告警中", "observing": "异常观察",
+              "stale": "探测超期", "waiting": "等待首检", "paused": "已暂停"}
+    servers = monitor_server_identity() if kind == "server" else {}
+    keyword = ""
+    rule_level = ""
+    if kind == "server":
+        states = monitoring.SERVER_STATES
+        keyword = request.args.get("q", "").strip()
+        rule_level = request.args.get("rule_level", "")
+        if rule_level not in {*monitoring.RULE_LEVELS, "unassigned"}:
+            rule_level = ""
+        if keyword:
+            term = keyword.casefold()
+            rows = [row for row in rows if any(term in value.casefold() for value in
+                    servers.get(row["asset_id"], {"name": f"服务器 #{row['asset_id']}"}).values())]
+        if rule_level == "unassigned":
+            rows = [row for row in rows if not row["rules"]]
+        elif rule_level:
+            rows = [row for row in rows if rule_level in row["rules"]]
+    counts = dict.fromkeys(states, 0)
+    for row in rows:
+        counts[row["state"]] += 1
+    selected = request.args.get("state", "")
+    if selected not in states:
+        selected = ""
+    return render_template(
+        "monitor_snapshot.html" if request.args.get("view") == "snapshot" else "monitor.html",
+        kind=kind, category=category,
+        servers=servers, keyword=keyword, rule_level=rule_level,
+        names=monitor_asset_names(kind) if kind == "service" else {},
+        rows=[row for row in rows if not selected or row["state"] == selected],
+        total=len(rows), states=states, counts=counts, selected=selected, stamp=monitoring.timestamp,
+        protocols=monitoring.PROTOCOL_LABELS,
+        resource_labels=monitoring.RESOURCE_LABELS, incident_states=monitoring.STATUS,
+        levels=monitoring.RULE_LEVELS,
+    )
+
+
+@app.get("/monitor/<category>/config")
+@login_required
+@role_required(["admin"])
+def monitor_config_page(category):
+    kind = MONITOR_CATEGORIES.get(category)
+    if not kind:
+        abort(404)
+    edit = None
+    if "edit" in request.args:
+        edit_id = request.args.get("edit", type=int)
+        edit = next((row for row in monitoring.read_checks(kind) if row["id"] == edit_id), None)
+        if edit is None:
+            abort(404)
+        if edit["rule_id"]:
+            return redirect(url_for("monitor_rule_config", edit=edit["rule_id"]))
+    if kind == "server" and edit is None:
+        return redirect(url_for("monitor_rules_page"))
+    choices = monitoring.PROTOCOLS[kind]
+    return render_template(
+        "monitor_config.html", kind=kind, category=category, names=monitor_asset_names(kind),
+        edit=edit, channels=monitoring.channel_names(),
+        protocols={name: monitoring.PROTOCOL_LABELS[name] for name in choices},
+        resource_labels=monitoring.RESOURCE_LABELS, selected=request.args.get("state"),
+    )
+
+
+@app.get("/monitor/servers/rules")
+@login_required
+@role_required(["admin"])
+def monitor_rules_page():
+    rules, owners = monitoring.read_resource_rules()
+    servers = monitor_server_identity()
+    members = {rule["id"]: [] for rule in rules}
+    for (server_id, _), rule_id in owners.items():
+        members[rule_id].append(servers.get(server_id, {"name": f"服务器 #{server_id}", "ip": ""}))
+    return render_template("monitor_rules.html", rules=rules, members=members, levels=monitoring.RULE_LEVELS,
+                           resource_labels=monitoring.RESOURCE_LABELS)
+
+
+@app.get("/monitor/servers/rules/config")
+@login_required
+@role_required(["admin"])
+def monitor_rule_config():
+    rules, owners = monitoring.read_resource_rules()
+    rule = None
+    if "edit" in request.args:
+        rule_id = request.args.get("edit", type=int)
+        rule = next((item for item in rules if item["id"] == rule_id), None)
+        if not rule:
+            abort(404)
+    rule_id = rule["id"] if rule else None
+    selected_level = rule["severity"] if rule else "warning"
+    candidates = []
+    for server_id, asset in monitor_server_identity().items():
+        eligible = [level for level in monitoring.RULE_LEVELS if owners.get((server_id, level)) in (None, rule_id)]
+        if eligible:
+            candidates.append({**asset, "id": server_id, "levels": eligible,
+                               "selected": rule is not None and owners.get((server_id, selected_level)) == rule_id})
+    candidates.sort(key=lambda asset: not asset["selected"])
+    return render_template("monitor_rule_config.html", rule=rule, candidates=candidates, selected_level=selected_level,
+                           has_visible_assets=any(selected_level in asset["levels"] for asset in candidates),
+                           levels=monitoring.RULE_LEVELS, resource_labels=monitoring.RESOURCE_LABELS,
+                           channels=monitoring.channel_names())
+
+
+@app.get("/monitor/notifications")
+@login_required
+@role_required(["admin"])
+def monitor_notifications():
+    with monitoring.db() as conn:
+        channels = conn.execute("SELECT id,name,kind,enabled FROM monitor_notification_channels ORDER BY id").fetchall()
+        reminder_intervals = monitoring.reminder_intervals(conn)
+        edit = None
+        if "edit" in request.args:
+            row = conn.execute("SELECT * FROM monitor_notification_channels WHERE id=?",
+                               (request.args.get("edit", type=int),)).fetchone()
+            if not row:
+                abort(404)
+            edit = monitor_channels.public_channel(row)
+    return render_template("monitor_notifications.html", channels=channels, edit=edit,
+                           types=monitor_channels.TYPES, smtp_security=monitor_channels.SMTP_SECURITY,
+                           levels=monitoring.RULE_LEVELS, reminder_intervals=reminder_intervals,
+                           recommended_intervals=monitoring.RECOMMENDED_REMINDER_MINUTES,
+                           deployment=monitoring.deployment_channels())
+
+
+@app.post("/api/monitor/notifications")
+@login_required
+@role_required(["admin"])
+def api_monitor_notifications():
+    action = request.form.get("action")
+    try:
+        with monitoring.db(write=True) as conn:
+            if action == "delete":
+                monitor_channels.delete_channel(conn, int(request.form.get("channel_id", "")))
+            elif action == "save_reminders":
+                monitoring.save_reminder_intervals(conn, request.form)
+            else:
+                monitor_channels.save_channel(conn, request.form)
+    except sqlite3.IntegrityError:
+        return jsonify(ok=False, message="此通知渠道名称已存在"), 409
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc) if "invalid literal" not in str(exc) else "请核对必填项及数字格式"), 400
+    audit_action = {"delete": "monitor_notification_delete", "save_reminders": "monitor_notification_reminders"}
+    record_audit(session["username"], audit_action.get(action, "monitor_notification_save"),
+                 result="success", target_type="monitor_notification")
+    return jsonify(ok=True, redirect=url_for("monitor_notifications"))
+
+
+@app.post("/api/monitor/servers/rules")
+@login_required
+@role_required(["admin"])
+def api_monitor_resource_rule():
+    deleting = request.form.get("action") == "delete"
+    try:
+        if deleting:
+            monitoring.delete_resource_rule(int(request.form.get("rule_id", "")),
+                                            int(request.form.get("revision", "")), session["username"])
+        else:
+            monitoring.save_resource_rule(request.form, request.form.getlist("server_ids"))
+    except sqlite3.IntegrityError:
+        return jsonify(ok=False, message="规则名称已存在，或资产归属已变更，请核对后重试"), 409
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc) if "invalid literal" not in str(exc) else "请核对必填项及数字格式"), 400
+    record_audit(session["username"], "monitor_resource_rule_delete" if deleting else "monitor_resource_rule",
+                 result="success", target_type="server")
+    return jsonify(ok=True, redirect=url_for("monitor_rules_page"))
+
+
+@app.post("/api/monitor/<category>")
+@login_required
+@role_required(["admin"])
+def api_monitor_config(category):
+    kind = MONITOR_CATEGORIES.get(category)
+    if not kind:
+        abort(404)
+    try:
+        action = request.form.get("action")
+        if action == "pause_server" and kind == "server":
+            paused = request.form.get("paused")
+            if paused not in ("0", "1"):
+                raise ValueError("请选择暂停或恢复监控")
+            monitoring.set_server_paused(int(request.form.get("asset_id", "")), paused == "1")
+        elif action == "toggle" and kind == "service":
+            monitoring.toggle_check(kind, int(request.form.get("check_id", "")))
+        elif action == "create_resources" and kind == "server":
+            monitoring.save_resource_checks(request.form)
+        else:
+            monitoring.save_check(kind, request.form)
+    except sqlite3.IntegrityError:
+        if action == "create_resources":
+            return jsonify(ok=False, message="所填监控项中有已配置的检查。请到列表编辑已有检查，或将对应阈值留空后再提交。"), 409
+        return jsonify(ok=False, message="此资产已配置相同的探测检查"), 409
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc) if "invalid literal" not in str(exc) else "请核对必填项及数字格式"), 400
+    record_audit(session["username"], "monitor_config", result="success", target_type=kind)
+    filters = {key: request.form.get(key) or None for key in ("q", "state", "rule_level")} if action == "pause_server" else {}
+    return jsonify(ok=True, redirect=url_for("monitor_page", category=category, **filters))
+
+
+@app.get("/api/monitor/pending")
+@login_required
+@role_required(["admin"])
+def api_monitor_pending():
+    return jsonify(count=monitoring.pending_count())
+
+
+@app.get("/ai/monitor-incidents")
+@login_required
+@role_required(["admin"])
+def monitor_incidents_page():
+    page = max(1, min(1_000_000, request.args.get("page", 1, type=int)))
+    pending_only = request.args.get("state") == "pending"
+    records = monitoring.read_incidents(page, pending_only=pending_only)
+    return render_template("monitor_incidents.html", incidents=records[:50], page=page,
+                           has_next=len(records) > 50, status=monitoring.STATUS, stamp=monitoring.timestamp,
+                           levels=monitoring.RULE_LEVELS, pending_only=pending_only)
+
+
+@app.get("/ai/monitor-incidents/<int:incident_id>")
+@login_required
+@role_required(["admin"])
+def monitor_incident_page(incident_id):
+    detail = monitoring.incident_detail(incident_id)
+    if detail is None:
+        abort(404)
+    return render_template("monitor_incident.html", **detail, status=monitoring.STATUS, levels=monitoring.RULE_LEVELS,
+                           stamp=monitoring.timestamp, can_open_chat=ai_service.enabled() and
+                           ai_service.role_allowed(session["role"]))
+
+
+@app.post("/api/monitor/incidents/<int:incident_id>")
+@login_required
+@role_required(["admin"])
+def api_monitor_incident_action(incident_id):
+    action = request.form.get("action")
+    try:
+        monitoring.incident_action(incident_id, action, request.form, session["username"])
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    record_audit(session["username"], "monitor_incident_" + action, result="success",
+                 target_type="monitor_incident", target_id=incident_id)
+    return jsonify(ok=True, redirect=url_for("monitor_incident_page", incident_id=incident_id))
+
+
 def initialize_runtime():
     """Start the process-local workers exactly once.
 
@@ -4418,6 +4868,7 @@ def initialize_runtime():
         start_scheduler()
         start_server_health_monitor()
         start_server_hardware_monitor()
+        monitoring.start(decrypt_server_credentials)
         _runtime_started = True
         return True
 

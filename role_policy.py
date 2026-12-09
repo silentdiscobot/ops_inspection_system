@@ -13,10 +13,14 @@ def can_access(role, path, method='GET'):
         return False
     if path in {'/', '/profile', '/api/update_password', '/api/logout', '/login', '/api/login', '/api/captcha'}:
         return True
+    if path == '/api/home/tasks':
+        return method in {'GET', 'HEAD'}
     if role in {'dashboard_viewer', 'asset_manager'}:
         if path in {'/dashboard', '/dashboard/server-status', '/dashboard/data-center', '/api/dashboard/status'}:
             return method in {'GET', 'HEAD'}
     if role == 'asset_manager':
+        if path == '/ai/knowledge' or path == '/api/ai/knowledge' or path.startswith('/api/ai/knowledge/'):
+            return True
         if path in {'/servers', '/servers-new', '/server-environments', '/service-systems', '/services', '/services-new', '/api/groups', '/api/service_systems', '/api/service_environments'}:
             return True
         if path.startswith('/api/servers') or path.startswith('/api/services'):

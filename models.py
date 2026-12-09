@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from typing import Optional, List
 import sqlite3, json, os
+from contextlib import closing
 from datetime import datetime, timedelta
 from config import (
     SQLITE_PATH,
@@ -144,6 +145,10 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'viewer',
     created_at TEXT NOT NULL,
     is_default INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS user_login_sessions (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS inspection_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -368,7 +373,167 @@ CREATE TABLE IF NOT EXISTS ai_insights (
     username TEXT, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_insights_run ON ai_insights(run_id);
+CREATE TABLE IF NOT EXISTS ai_knowledge_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'shared')),
+    archived INTEGER NOT NULL DEFAULT 0,
+    source_type TEXT NOT NULL CHECK (source_type IN ('upload', 'conversation')),
+    source_conversation_id INTEGER,
+    source_message_id INTEGER,
+    filename TEXT,
+    attachment_token TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS ai_knowledge_index USING fts5(
+    document_id UNINDEXED, title, tags, section, body, tokenize='trigram'
+);
+CREATE TABLE IF NOT EXISTS ai_knowledge_contexts (
+    conversation_id INTEGER NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,
+    message_id INTEGER PRIMARY KEY REFERENCES ai_messages(id) ON DELETE CASCADE,
+    citations TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_knowledge_context_conversation
+    ON ai_knowledge_contexts(conversation_id);
+CREATE TABLE IF NOT EXISTS ai_background_usage (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    username TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL
+);
 """
+
+MONITOR_CHECKS_SQL = """
+CREATE TABLE IF NOT EXISTS {table} (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    asset_id INTEGER NOT NULL,
+    protocol TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL,
+    failure_limit INTEGER NOT NULL,
+    recovery_limit INTEGER NOT NULL,
+    ai_enabled INTEGER NOT NULL,
+    notify INTEGER NOT NULL,
+    auto_pin TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 0,
+    next_probe REAL NOT NULL DEFAULT 0,
+    ok INTEGER,
+    failures INTEGER NOT NULL DEFAULT 0,
+    successes INTEGER NOT NULL DEFAULT 0,
+    last_probe REAL,
+    detail TEXT NOT NULL DEFAULT '',
+    threshold REAL,
+    status_min INTEGER NOT NULL DEFAULT 200,
+    status_max INTEGER NOT NULL DEFAULT 299,
+    rule_id INTEGER REFERENCES monitor_rules(id),
+    retired INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+MONITOR_RULE_ASSETS_SQL = """
+CREATE TABLE IF NOT EXISTS {table} (
+    server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    rule_id INTEGER NOT NULL REFERENCES monitor_rules(id),
+    severity TEXT NOT NULL,
+    PRIMARY KEY(server_id, severity)
+);
+"""
+
+MONITOR_SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS monitor_rules (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    severity TEXT NOT NULL,
+    cpu_threshold REAL,
+    memory_threshold REAL,
+    disk_threshold REAL,
+    disk_path TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL,
+    failure_limit INTEGER NOT NULL,
+    recovery_limit INTEGER NOT NULL,
+    ai_enabled INTEGER NOT NULL,
+    notify INTEGER NOT NULL,
+    connectivity TEXT NOT NULL DEFAULT '',
+    connectivity_port INTEGER NOT NULL DEFAULT 0,
+    latency_threshold REAL,
+    revision INTEGER NOT NULL DEFAULT 0
+);
+{MONITOR_RULE_ASSETS_SQL.format(table="monitor_rule_assets")}
+{MONITOR_CHECKS_SQL.format(table="monitor_checks")}
+CREATE TABLE IF NOT EXISTS monitor_paused_servers (
+    server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS monitor_notification_channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    kind TEXT NOT NULL,
+    encrypted_settings TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS monitor_reminder_settings (
+    severity TEXT PRIMARY KEY,
+    interval_minutes INTEGER NOT NULL CHECK(interval_minutes >= 0)
+);
+CREATE TABLE IF NOT EXISTS monitor_incidents (
+    id INTEGER PRIMARY KEY,
+    check_id INTEGER NOT NULL REFERENCES monitor_checks(id),
+    target TEXT NOT NULL,
+    status TEXT NOT NULL,
+    opened_at REAL NOT NULL,
+    closed_at REAL,
+    failures INTEGER NOT NULL,
+    latest TEXT NOT NULL,
+    threshold_alert INTEGER NOT NULL DEFAULT 0,
+    severity TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '{{}}',
+    diagnosis TEXT NOT NULL DEFAULT '{{}}',
+    root_cause TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '',
+    server_id INTEGER,
+    repair_pin TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    auto INTEGER NOT NULL DEFAULT 0,
+    attempted INTEGER NOT NULL DEFAULT 0,
+    announced INTEGER NOT NULL DEFAULT 0,
+    reminder_at REAL,
+    repair_after REAL,
+    verify_after REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS monitor_one_open_incident
+    ON monitor_incidents(check_id) WHERE closed_at IS NULL;
+CREATE INDEX IF NOT EXISTS monitor_incident_status ON monitor_incidents(status, id);
+CREATE TABLE IF NOT EXISTS monitor_events (
+    id INTEGER PRIMARY KEY,
+    incident_id INTEGER NOT NULL REFERENCES monitor_incidents(id),
+    at REAL NOT NULL,
+    label TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS monitor_incident_events ON monitor_events(incident_id, id);
+CREATE TABLE IF NOT EXISTS monitor_delivery (
+    id INTEGER PRIMARY KEY,
+    incident_id INTEGER NOT NULL REFERENCES monitor_incidents(id),
+    channel TEXT NOT NULL,
+    message TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt REAL NOT NULL DEFAULT 0,
+    is_reminder INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'queued'
+);
+CREATE INDEX IF NOT EXISTS monitor_delivery_state ON monitor_delivery(state, next_attempt);
+CREATE INDEX IF NOT EXISTS monitor_delivery_pending ON monitor_delivery(incident_id, channel, id) WHERE state='queued';
+"""
+
 
 def get_conn():
     os.makedirs(os.path.dirname(SQLITE_PATH), exist_ok=True)
@@ -378,10 +543,69 @@ def get_conn():
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
+
+def migrate_monitor_rule_levels(conn):
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if any(row[3] == "u" for row in conn.execute("PRAGMA index_list(monitor_checks)")):
+                columns = ", ".join(row[1] for row in conn.execute("PRAGMA table_info(monitor_checks)"))
+                conn.execute(MONITOR_CHECKS_SQL.format(table="monitor_checks_new"))
+                conn.execute(f"INSERT INTO monitor_checks_new ({columns}) SELECT {columns} FROM monitor_checks")
+                conn.execute("DROP TABLE monitor_checks")
+                conn.execute("ALTER TABLE monitor_checks_new RENAME TO monitor_checks")
+            if "severity" not in {row[1] for row in conn.execute("PRAGMA table_info(monitor_rule_assets)")}:
+                conn.execute(MONITOR_RULE_ASSETS_SQL.format(table="monitor_rule_assets_new"))
+                conn.execute("""INSERT INTO monitor_rule_assets_new(server_id,rule_id,severity)
+                    SELECT a.server_id,a.rule_id,r.severity FROM monitor_rule_assets a
+                    JOIN monitor_rules r ON r.id=a.rule_id""")
+                conn.execute("DROP TABLE monitor_rule_assets")
+                conn.execute("ALTER TABLE monitor_rule_assets_new RENAME TO monitor_rule_assets")
+            conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS monitor_independent_check
+                ON monitor_checks(kind,asset_id,protocol,port,path) WHERE rule_id IS NULL AND retired=0""")
+            conn.execute("DROP INDEX IF EXISTS monitor_rule_check")
+            conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS monitor_rule_endpoint
+                ON monitor_checks(rule_id,asset_id,protocol,port,path) WHERE rule_id IS NOT NULL""")
+            conn.execute("CREATE INDEX IF NOT EXISTS monitor_rule_members ON monitor_rule_assets(rule_id)")
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db():
     conn = get_conn()
     cur = conn.cursor()
     cur.executescript(SCHEMA_SQL)
+    cur.executescript(MONITOR_SCHEMA_SQL)
+    for table, definitions in {
+        "monitor_rules": {
+            "connectivity": "TEXT NOT NULL DEFAULT ''",
+            "connectivity_port": "INTEGER NOT NULL DEFAULT 0",
+            "latency_threshold": "REAL",
+        },
+        "monitor_checks": {
+            "threshold": "REAL",
+            "status_min": "INTEGER NOT NULL DEFAULT 200",
+            "status_max": "INTEGER NOT NULL DEFAULT 299",
+            "rule_id": "INTEGER REFERENCES monitor_rules(id)",
+            "retired": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "monitor_incidents": {
+            "repair_pin": "TEXT NOT NULL DEFAULT ''",
+            "threshold_alert": "INTEGER NOT NULL DEFAULT 0",
+            "severity": "TEXT NOT NULL DEFAULT ''",
+            "reminder_at": "REAL",
+        },
+        "monitor_delivery": {
+            "is_reminder": "INTEGER NOT NULL DEFAULT 0",
+        },
+    }.items():
+        columns = {row[1] for row in cur.execute(f"PRAGMA table_info({table})")}
+        for column, definition in definitions.items():
+            if column not in columns:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    migrate_monitor_rule_levels(conn)
     cur.execute("PRAGMA table_info(servers)")
     server_columns = {row[1] for row in cur.fetchall()}
     if 'auth_type' not in server_columns:
@@ -1124,6 +1348,16 @@ def mark_resource_event_recovered(event_id: int, at: str = None):
     conn.close()
 
 
+def count_open_resource_change_events():
+    conn = get_conn()
+    try:
+        return conn.execute("""SELECT COUNT(*) FROM resource_change_events e
+            JOIN servers s ON s.id=e.server_id
+            WHERE e.status IN ('pending', 'confirmed_abnormal', 'recovered_pending')""").fetchone()[0]
+    finally:
+        conn.close()
+
+
 def list_resource_change_events(status: str = '', server_id=None, limit: int = 200):
     conn = get_conn()
     conn.row_factory = row_to_dict
@@ -1495,6 +1729,39 @@ def get_user(username: str):
     user = cur.fetchone()
     conn.close()
     return user
+
+def get_login_account(username: str):
+    with closing(get_conn()) as conn:
+        conn.row_factory = row_to_dict
+        return conn.execute("""
+            SELECT users.role, user_login_sessions.token
+            FROM users LEFT JOIN user_login_sessions ON users.id = user_login_sessions.user_id
+            WHERE users.username = ?
+        """, (username,)).fetchone()
+
+
+def replace_login_session(user, token: str, upgraded_password=None):
+    with closing(get_conn()) as conn, conn:
+        result = conn.execute("""
+            INSERT INTO user_login_sessions(user_id, token)
+            SELECT id, ? FROM users WHERE id = ? AND username = ? AND password = ?
+            ON CONFLICT(user_id) DO UPDATE SET token = excluded.token
+        """, (token, user['id'], user['username'], user['password']))
+        if result.rowcount != 1:
+            return False
+        if upgraded_password is not None:
+            conn.execute("UPDATE users SET password = ? WHERE id = ?",
+                         (upgraded_password, user['id']))
+        return True
+
+
+def revoke_login_session(username: str, token: str):
+    with closing(get_conn()) as conn, conn:
+        conn.execute("""
+            DELETE FROM user_login_sessions
+            WHERE user_id = (SELECT id FROM users WHERE username = ?) AND token = ?
+        """, (username, token))
+
 
 def list_users():
     """获取所有用户"""
@@ -2889,6 +3156,17 @@ def get_ai_insight(insight_id: int):
     return row
 
 
+def record_ai_background_usage(username, model, prompt_tokens, completion_tokens):
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute("""INSERT INTO ai_background_usage
+                (created_at,username,model,prompt_tokens,completion_tokens) VALUES (?,?,?,?,?)""",
+                (_now_text(), username, model, prompt_tokens, completion_tokens))
+    finally:
+        conn.close()
+
+
 def ai_usage_summary(days: int = 30, by: str = "model"):
     """按日期聚合用量；by=user 时归集到会话归属人，用于费用分摊。"""
     conn = get_conn()
@@ -2901,15 +3179,21 @@ def ai_usage_summary(days: int = 30, by: str = "model"):
     else:
         group_sql = "COALESCE(m.model, '')"
         join_sql = ""
+    background_group = "username" if by == "user" else "model"
     cur.execute(f"""
-        SELECT substr(m.created_at, 1, 10) AS day, {group_sql} AS target,
-               SUM(m.prompt_tokens) AS prompt_tokens,
-               SUM(m.completion_tokens) AS completion_tokens,
+        SELECT substr(created_at, 1, 10) AS day, target,
+               SUM(prompt_tokens) AS prompt_tokens,
+               SUM(completion_tokens) AS completion_tokens,
                COUNT(*) AS calls
-        FROM ai_messages m {join_sql}
-        WHERE m.role='assistant' AND m.created_at >= ?
+        FROM (
+            SELECT m.created_at, {group_sql} AS target, m.prompt_tokens, m.completion_tokens
+            FROM ai_messages m {join_sql} WHERE m.role='assistant' AND m.created_at >= ?
+            UNION ALL
+            SELECT created_at, {background_group}, prompt_tokens, completion_tokens
+            FROM ai_background_usage WHERE created_at >= ?
+        )
         GROUP BY day, target ORDER BY day DESC, calls DESC
-    """, (since,))
+    """, (since, since))
     rows = cur.fetchall()
     conn.close()
     return rows
@@ -2931,6 +3215,11 @@ def ai_usage_today(username: str = None):
         params.append(username)
     cur.execute(sql, params)
     total = cur.fetchone()[0] or 0
+    background = """SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+                    FROM ai_background_usage WHERE substr(created_at, 1, 10) = ?"""
+    if username:
+        background += " AND username=?"
+    total += cur.execute(background, params).fetchone()[0]
     conn.close()
     return int(total)
 

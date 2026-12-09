@@ -31,6 +31,11 @@
   var insight = { streamId: null, offset: 0, text: '', timer: null, errors: 0, runId: null };
   var providerEditing = { id: null };
   var skillsState = { items: [], active: null, root: '' };
+  var knowledgeSelection = { documents: new Map(), auto: false };
+  var knowledgeDraft = new Map();
+  var knowledgeSearchRequest = 0;
+  var knowledgeSaveDialogVersion = 0;
+  var KNOWLEDGE_LIMIT = 3;
 
   // ---------------- 基础工具 ----------------
   function $(id) { return document.getElementById(id); }
@@ -391,6 +396,20 @@
       return Promise.resolve();
     }
     stopPolling();
+    var draftInput = $('aiInput');
+    if (draftInput && draftInput.dataset.monitorIncident) {
+      draftInput.value = '';
+      delete draftInput.dataset.monitorIncident;
+      autoGrow(draftInput);
+      var url = new URL(location.href);
+      url.searchParams.delete('incident');
+      url.searchParams.set('conversation', String(id));
+      history.replaceState(history.state, '', url);
+    }
+    if (state.conversationId && String(id) !== String(state.conversationId)) {
+      knowledgeSelection = { documents: new Map(), auto: false };
+      renderKnowledgeSelection();
+    }
     state.conversationId = id;
     state.offset = 0;
     state.liveText = '';
@@ -413,6 +432,8 @@
     setSideOpen(false);
     stopPolling();
     state.conversationId = null;
+    knowledgeSelection = { documents: new Map(), auto: false };
+    renderKnowledgeSelection();
     state.liveText = '';
     state.streamId = null;
     setStatus('');
@@ -553,7 +574,35 @@
     }
     if (row.duration_ms) meta.push((row.duration_ms / 1000).toFixed(1) + 's');
     if (row.created_at) meta.push(row.created_at);
-    if (meta.length) body.appendChild(node('div', 'ai-meta', meta.join(' · ')));
+    var footer = node('div', 'ai-reply-footer');
+    if (meta.length) footer.appendChild(node('div', 'ai-meta', meta.join(' · ')));
+    if (row.role === 'assistant' && row.status === 'done' && row.content) {
+      var actions = node('details', 'ai-reply-actions');
+      var toggle = node('summary', null, '⋯');
+      toggle.setAttribute('aria-label', '回复操作');
+      var saveReply = node('button', 'btn btn-outline btn-sm', '存入知识库');
+      saveReply.type = 'button';
+      saveReply.addEventListener('click', function () {
+        actions.open = false;
+        toggle.focus();
+        openKnowledgeSave(row);
+      });
+      actions.appendChild(toggle);
+      actions.appendChild(saveReply);
+      footer.appendChild(actions);
+    }
+    if (footer.childElementCount) body.appendChild(footer);
+    if (row.knowledge_sources && row.knowledge_sources.length) {
+      var sources = node('div', 'knowledge-actions knowledge-sources');
+      sources.appendChild(node('span', 'ai-meta', '引用来源'));
+      row.knowledge_sources.forEach(function (source, index) {
+        var link = node('a', 'btn btn-outline btn-sm',
+          '[' + (index + 1) + '] ' + source.title + ' · ' + source.section);
+        link.href = '/ai/knowledge?doc=' + encodeURIComponent(source.id);
+        sources.appendChild(link);
+      });
+      body.appendChild(sources);
+    }
     if (row.status === 'failed' && row.error && row.content) {
       body.appendChild(node('div', 'ai-error-text', row.error));
     }
@@ -898,13 +947,20 @@
 
     var run = function () {
       if (!state.conversationId) {
-        createConversation({ title: '新会话' }).then(function () {
+        var incidentId = input && input.dataset.monitorIncident;
+        state.sending = true;
+        createConversation({ title: incidentId ? '监控故障 #' + incidentId : '新会话' }).then(function () {
+          state.sending = false;
           if (state.conversationId) sendMessage(content);
           else uiAlert('会话创建失败', 'error');
-        }).catch(function (error) { uiAlert(error.message, 'error'); });
+        }).catch(function (error) {
+          state.sending = false;
+          uiAlert(error.message, 'error');
+        });
         return;
       }
       state.sending = true;
+      var conversationId = state.conversationId;
       var sendBtn = $('aiSend');
       if (sendBtn) sendBtn.disabled = true;
       if (input && typeof presetText !== 'string') { input.value = ''; autoGrow(input); }
@@ -913,16 +969,24 @@
       api('POST', '/api/ai/conversations/' + state.conversationId + '/messages', {
         content: content,
         provider_id: currentProviderId(),
-        access_mode: currentAccessMode()
+        access_mode: currentAccessMode(),
+        knowledge: { document_ids: Array.from(knowledgeSelection.documents.keys()), auto: knowledgeSelection.auto }
       }).then(function (data) {
         updateChatTitle(data.conversation_title || state.currentTitle);
-        if (data.fallback) setHint('已切换传统运维规则引擎，未调用大模型');
+        knowledgeSelection = { documents: new Map(), auto: false };
+        renderKnowledgeSelection();
+        if (data.knowledge_enabled) setHint('本轮使用知识库问答');
+        else if (data.fallback) setHint('已切换传统运维规则引擎，未调用大模型');
         else if (data.tools_enabled === false) setHint('该模型未开启工具调用，只能基于系统快照回答');
         attachStream(data.stream_id, 'chat', false);
         loadConversations().catch(function () {});
       }).catch(function (error) {
         uiAlert(error.message, 'error');
         setStatus('');
+        if (input && !input.value && state.conversationId === conversationId) {
+          input.value = content;
+          autoGrow(input);
+        }
         return loadConversation(state.conversationId, { attach: true }).catch(function () {});
       }).finally(function () {
         state.sending = false;
@@ -930,6 +994,188 @@
       });
     };
     run();
+  }
+
+  function renderKnowledgeSelection() {
+    var box = $('aiKnowledgeSelection');
+    if (!box) return;
+    var items = Array.from(knowledgeSelection.documents.values());
+    if (knowledgeSelection.auto) items.push('自动检索');
+    box.textContent = items.length ? '本轮引用：' + items.join('、') : '';
+  }
+
+  function renderKnowledgeDraft() {
+    var list = clear($('aiKnowledgeChosen'));
+    $('aiKnowledgeCount').textContent = knowledgeDraft.size + ' / ' + KNOWLEDGE_LIMIT;
+    $('aiKnowledgeEmpty').hidden = knowledgeDraft.size > 0;
+    $('aiKnowledgeClear').disabled = !knowledgeDraft.size;
+    knowledgeDraft.forEach(function (title, id) {
+      var chip = node('li', 'knowledge-picker-chip');
+      var remove = node('button', null, '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', '移除 ' + title);
+      remove.addEventListener('click', function () {
+        var index = Array.from(list.children).indexOf(chip);
+        knowledgeDraft.delete(id);
+        $('aiKnowledgeLimit').textContent = '';
+        renderKnowledgeDraft();
+        var next = list.children[Math.min(index, list.children.length - 1)];
+        (next ? next.querySelector('button') : $('aiKnowledgeSearch')).focus();
+      });
+      chip.append(node('span', null, title), remove);
+      list.appendChild(chip);
+    });
+    $('aiKnowledgeChoices').querySelectorAll('input').forEach(function (input) {
+      input.checked = knowledgeDraft.has(Number(input.value));
+    });
+  }
+
+  function loadKnowledgeChoices() {
+    var picker = $('aiKnowledgePicker');
+    var choices = $('aiKnowledgeChoices');
+    var status = $('aiKnowledgePickerStatus');
+    var retry = $('aiKnowledgeRetry');
+    var requestId = ++knowledgeSearchRequest;
+    var query = $('aiKnowledgeSearch').value.trim();
+    clear(choices);
+    choices.setAttribute('aria-busy', 'true');
+    retry.hidden = true;
+    status.textContent = '正在查找…';
+
+    function currentRequest() {
+      return requestId === knowledgeSearchRequest && picker.open && picker.isConnected;
+    }
+
+    api('GET', '/api/ai/knowledge?q=' + encodeURIComponent(query)).then(function (data) {
+      if (!currentRequest()) return;
+      data.documents.forEach(function (item) {
+        var id = item.id;
+        var title = item.title;
+        var row = node('li');
+        var label = node('label', 'knowledge-picker-choice');
+        var checkbox = node('input');
+        var copy = node('span', 'knowledge-picker-choice-text');
+        var meta = [item.visibility === 'shared' ? '团队共享' : '仅自己',
+          item.source_type === 'upload' ? '上传文档' : 'AI 会话'];
+        if (item.tags) meta.push(item.tags);
+        copy.append(node('strong', null, title), node('small', null, meta.join(' · ')));
+        checkbox.type = 'checkbox';
+        checkbox.value = id;
+        checkbox.checked = knowledgeDraft.has(id);
+        checkbox.addEventListener('change', function () {
+          var limit = $('aiKnowledgeLimit');
+          if (checkbox.checked && knowledgeDraft.size >= KNOWLEDGE_LIMIT) {
+            checkbox.checked = false;
+            limit.textContent = '已选满 3 份，请先移除一份。';
+            return;
+          }
+          if (checkbox.checked) knowledgeDraft.set(id, title);
+          else knowledgeDraft.delete(id);
+          limit.textContent = '';
+          renderKnowledgeDraft();
+        });
+        label.append(checkbox, copy);
+        row.appendChild(label);
+        choices.appendChild(row);
+      });
+      var count = data.documents.length;
+      status.textContent = count === 100 ? '显示前 100 份文档，可继续缩小搜索范围。' :
+        (count ? count + ' 份文档' : (query ? '未找到匹配文档，请更换关键词。' : '知识库中暂无可引用的文档。'));
+    }).catch(function (error) {
+      if (currentRequest()) {
+        status.textContent = error.message;
+        retry.hidden = false;
+      }
+    }).finally(function () {
+      if (currentRequest()) choices.setAttribute('aria-busy', 'false');
+    });
+  }
+
+  function openKnowledgePicker() {
+    knowledgeDraft = new Map(knowledgeSelection.documents);
+    $('aiKnowledgeAuto').checked = knowledgeSelection.auto;
+    $('aiKnowledgeSearch').value = '';
+    $('aiKnowledgeLimit').textContent = '';
+    renderKnowledgeDraft();
+    $('aiKnowledgePicker').showModal();
+    loadKnowledgeChoices();
+  }
+
+  function openKnowledgeSave(row) {
+    knowledgeSaveDialogVersion++;
+    var form = $('aiKnowledgeSaveForm');
+    form.reset();
+    form.querySelector('button[type="submit"]').disabled = false;
+    form.dataset.messageId = row.id;
+    form.elements.title.value = (state.currentTitle || 'AI 会话回复').slice(0, 160);
+    form.elements.body.value = row.content;
+    $('aiKnowledgeSaveStatus').textContent = '';
+    $('aiKnowledgeSave').showModal();
+  }
+
+  function bindKnowledgeHandlers() {
+    if (!$('aiKnowledgePick')) return;
+    bindClick('aiKnowledgePick', openKnowledgePicker);
+    var timer;
+    $('aiKnowledgePicker').addEventListener('close', function () {
+      if (this.open) return;
+      window.clearTimeout(timer);
+      knowledgeSearchRequest++;
+    });
+    $('aiKnowledgeSearch').addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      window.clearTimeout(timer);
+      loadKnowledgeChoices();
+    });
+    $('aiKnowledgeSearch').addEventListener('input', function () {
+      window.clearTimeout(timer);
+      knowledgeSearchRequest++;
+      clear($('aiKnowledgeChoices'));
+      $('aiKnowledgePickerStatus').textContent = '正在查找…';
+      $('aiKnowledgeRetry').hidden = true;
+      timer = window.setTimeout(function () {
+        if ($('aiKnowledgePicker') && $('aiKnowledgePicker').open) loadKnowledgeChoices();
+      }, 200);
+    });
+    bindClick('aiKnowledgeRetry', function () {
+      $('aiKnowledgeSearch').focus();
+      loadKnowledgeChoices();
+    });
+    bindClick('aiKnowledgeClear', function () {
+      knowledgeDraft.clear();
+      $('aiKnowledgeLimit').textContent = '';
+      renderKnowledgeDraft();
+      $('aiKnowledgeSearch').focus();
+    });
+    $('aiKnowledgePickerForm').addEventListener('submit', function (event) {
+      event.preventDefault();
+      knowledgeSelection = { documents: new Map(knowledgeDraft), auto: $('aiKnowledgeAuto').checked };
+      renderKnowledgeSelection();
+      $('aiKnowledgePicker').close();
+    });
+    document.querySelectorAll('[data-close-dialog]').forEach(function (button) {
+      button.addEventListener('click', function () { button.closest('dialog').close(); });
+    });
+    $('aiKnowledgeSaveForm').addEventListener('submit', function (event) {
+      event.preventDefault();
+      var form = event.currentTarget;
+      var button = form.querySelector('button[type="submit"]');
+      var dialog = $('aiKnowledgeSave');
+      var dialogVersion = knowledgeSaveDialogVersion;
+      var status = $('aiKnowledgeSaveStatus');
+      var values = Object.fromEntries(new FormData(form));
+      values.message_id = Number(form.dataset.messageId);
+      status.textContent = '';
+      button.disabled = true;
+      api('POST', '/api/ai/knowledge', values).then(function () {
+        if (dialog.open && dialogVersion === knowledgeSaveDialogVersion) dialog.close();
+      }).catch(function (error) {
+        if (!dialog.open || dialogVersion !== knowledgeSaveDialogVersion) return;
+        status.textContent = error.message;
+        button.disabled = false;
+      });
+    });
   }
 
   function autoGrow(input) {
@@ -1610,6 +1856,7 @@
 
   // ---------------- 事件绑定 ----------------
   function bindStaticHandlers() {
+    bindKnowledgeHandlers();
     var send = $('aiSend');
     if (send) send.addEventListener('click', function () { sendMessage(); });
 
@@ -1703,6 +1950,17 @@
     if (CFG.page === 'insights') {
       loadProviders().catch(function () { return null; });
       loadInsightPage();
+      return;
+    }
+    var composer = $('aiInput');
+    if (composer && composer.dataset.monitorIncident) {
+      showWelcome();
+      updateChatTitle('监控故障 #' + composer.dataset.monitorIncident);
+      setHint('已带入故障信息，可编辑后发送');
+      autoGrow(composer);
+      composer.focus();
+      Promise.all([loadProviders(), loadConversations()])
+        .catch(function (error) { uiAlert(error.message, 'error'); });
       return;
     }
     Promise.all([loadProviders(), loadConversations()])

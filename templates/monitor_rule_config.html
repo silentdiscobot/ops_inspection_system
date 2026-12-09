@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header monitor-page-header">
+  <h1 class="page-title">{{ '编辑阈值规则' if rule else '新建阈值规则' }}</h1>
+  <a class="btn btn-outline" href="{{ url_for('monitor_rules_page') }}">返回阈值规则</a>
+</div>
+<section class="card">
+  <form class="card-body" method="post" action="{{ url_for('api_monitor_resource_rule') }}" data-monitor-form>
+    {% if rule %}
+      <input type="hidden" name="rule_id" value="{{ rule.id }}">
+      <input type="hidden" name="revision" value="{{ rule.revision }}">
+    {% endif %}
+    <div class="monitor-fields">
+      <label>规则名称 <input class="form-control" name="name" maxlength="80" value="{{ rule.name if rule else '' }}" required></label>
+      <label>告警级别
+        <select class="form-select" name="severity" id="monitorRuleLevel">
+          {% for severity, label in levels.items() %}<option value="{{ severity }}"{% if selected_level == severity %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <fieldset class="monitor-form-section">
+      <legend>资源阈值</legend>
+      <div class="monitor-fields">
+        {% for metric, label in resource_labels.items() %}
+          {% set value = rule[metric ~ '_threshold'] if rule else 85 %}
+          <label>{{ label }}阈值（%）
+            <input class="form-control" type="number" min="0.01" max="100" step="0.01" name="{{ metric }}_threshold" value="{{ value if value is not none else '' }}">
+          </label>
+        {% endfor %}
+        <label>磁盘文件系统路径 <input class="form-control" name="disk_path" maxlength="200" value="{{ rule.disk_path if rule else '' }}" placeholder="留空检查所有文件系统"></label>
+      </div>
+      <p class="monitor-muted monitor-rule-note">留空可跳过该指标；磁盘路径留空时，以所有文件系统中使用率最高的一项判定告警。</p>
+    </fieldset>
+    <fieldset class="monitor-form-section">
+      <legend>连通性检查</legend>
+      {% set connectivity = rule.connectivity if rule else 'ssh' %}
+      <div class="monitor-fields">
+        <label>检查方式 <select class="form-select" name="connectivity" id="monitorConnectivity">
+          <option value=""{% if not connectivity %} selected{% endif %}>关闭连通性检查</option>
+          <option value="ssh"{% if connectivity == 'ssh' %} selected{% endif %}>SSH 认证</option>
+          <option value="tcp"{% if connectivity == 'tcp' %} selected{% endif %}>TCP 端口</option>
+        </select></label>
+        <label data-connectivity="tcp">TCP 端口 <input class="form-control" name="connectivity_port" type="number" min="1" max="65535" data-monitor-required value="{{ rule.connectivity_port if rule and rule.connectivity_port else 22 }}"></label>
+        <label data-connectivity="ssh tcp">响应时间阈值（毫秒） <input class="form-control" name="latency_threshold" type="number" min="1" max="30000" step="0.01" value="{{ rule.latency_threshold if rule and rule.latency_threshold is not none else '' }}" placeholder="留空时仅检查连通性"></label>
+      </div>
+    </fieldset>
+    <fieldset class="monitor-form-section">
+      <legend>加入规则的服务器</legend>
+      <p class="monitor-muted">每台服务器在同一个告警级别只能加入一条规则。</p>
+      <div class="monitor-asset-grid">
+        {% for asset in candidates %}
+        {% set eligible = selected_level in asset.levels %}
+        <label data-rule-levels="{{ asset.levels|join(' ') }}"{% if not eligible %} hidden{% endif %}>
+          <input type="checkbox" name="server_ids" value="{{ asset.id }}"{% if asset.selected %} checked{% endif %}{% if not eligible %} disabled{% endif %}>
+          <span>{{ asset.name }} <code>{{ asset.ip }}</code></span>
+        </label>
+        {% endfor %}
+      </div>
+      <p id="monitorRuleNoAssets"{% if has_visible_assets %} hidden{% endif %}>该级别暂无可添加的服务器。</p>
+    </fieldset>
+    <fieldset class="monitor-form-section">
+      <legend>检查与通知</legend>
+      <div class="monitor-fields">
+        <label>检查间隔（秒） <input class="form-control" type="number" min="10" max="3600" name="interval" value="{{ rule.interval_seconds if rule else 30 }}" required></label>
+        <label>连续异常次数 <input class="form-control" type="number" min="1" max="10" name="failures" value="{{ rule.failure_limit if rule else 2 }}" required></label>
+        <label>连续恢复次数 <input class="form-control" type="number" min="1" max="10" name="recovery" value="{{ rule.recovery_limit if rule else 2 }}" required></label>
+      </div>
+      <div class="monitor-options">
+        <label><input type="checkbox" name="ai"{% if not rule or rule.ai_enabled %} checked{% endif %}> 优先由 AI 诊断</label>
+        <label><input type="checkbox" name="notify"{% if rule and rule.notify %} checked{% endif %}> 发送告警通知</label>
+        <small>{{ ('已启用渠道 · ' ~ channels|join('、')) if channels else '暂无已启用的渠道。' }} <a href="{{ url_for('monitor_notifications') }}">消息通知配置</a></small>
+      </div>
+    </fieldset>
+    <p data-monitor-error role="alert" class="monitor-error"></p>
+    <div class="monitor-actions monitor-section">
+      <button type="submit" class="btn btn-primary">保存规则</button>
+      <a class="btn btn-outline" href="{{ url_for('monitor_rules_page') }}">取消</a>
+    </div>
+  </form>
+</section>
+{% endblock %}
