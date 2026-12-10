@@ -435,12 +435,12 @@ function applyServiceFilters() {
       });
     })
     .then(function (data) {
-      if (requestId !== serviceFilterRequestId) return;
+      if (requestId !== serviceFilterRequestId || !tbody.isConnected) return;
       if (!Array.isArray(data)) throw new Error('服务信息表数据格式异常');
       renderServiceRows(data);
     })
     .catch(function (error) {
-      if (requestId !== serviceFilterRequestId) return;
+      if (requestId !== serviceFilterRequestId || !tbody.isConnected) return;
       tbody.innerHTML = '<tr><td colspan="9" class="empty-row"><span>加载失败：' +
         escapeServiceHtml(error.message) + '</span></td></tr>';
     });
@@ -505,8 +505,9 @@ function resetServiceFilters() {
 function initServiceListFilters() {
   var tbody = document.getElementById('serviceTbody');
   if (!tbody) return;
-  ['filterSystem', 'filterEnvironment', 'filterServiceType', 'filterStatus'].forEach(function (id) {
-    var element = document.getElementById(id);
+  var filters = ['filterSystem', 'filterEnvironment', 'filterServiceType', 'filterStatus']
+    .map(id => document.getElementById(id));
+  filters.forEach(function (element) {
     if (element && element.dataset.filterBound !== '1') {
       element.addEventListener('change', applyServiceFilters);
       element.dataset.filterBound = '1';
@@ -529,7 +530,9 @@ function initServiceListFilters() {
     resetButton.addEventListener('click', resetServiceFilters);
     resetButton.dataset.filterBound = '1';
   }
-  applyServiceFilters();
+  if ((keywordInput && keywordInput.value.trim()) || filters.some(element => element && element.value)) {
+    applyServiceFilters();
+  }
 }
 
 async function viewService(serviceId) {
@@ -1002,11 +1005,10 @@ function initServicePage() {
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initServicePage);
 else initServicePage();
-document.addEventListener('lingtu:page-load', initServicePage);
 document.addEventListener('lingtu:before-unmount', function () {
   closeRevealDialog();
   closeViewService();
-});
+}, {once: true});
 
 window.applyServiceFilters = applyServiceFilters;
 window.resetServiceFilters = resetServiceFilters;

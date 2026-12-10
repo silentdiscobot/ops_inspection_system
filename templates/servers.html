@@ -151,7 +151,7 @@
             <button type="button" class="btn btn-secondary" onclick="resetServerFilters()">重置</button>
           </div>
           <div class="server-search-group">
-            <input id="serverKeyword" class="form-control server-search" type="search" placeholder="搜索名称、IP、机房、机柜或备注" onkeydown="if(event.key === 'Enter') submitServerSearch()">
+            <input id="serverKeyword" class="form-control server-search" type="search" placeholder="搜索名称、IP、机房、机柜或备注" onkeydown="if (event.key === 'Enter') { event.preventDefault(); submitServerSearch(); }">
             <button type="button" class="btn btn-primary server-search-btn" onclick="submitServerSearch()">搜索</button>
           </div>
         </div>
@@ -913,13 +913,13 @@ function applyServerFilters() {
         });
       })
       .then(function(data) {
-        if (requestId !== serverFilterRequestId) return false;
+        if (requestId !== serverFilterRequestId || !tbody.isConnected) return false;
         if (!Array.isArray(data)) throw new Error('服务器列表数据格式异常');
         renderServerRows(data);
         return true;
       })
       .catch(function(error) {
-        if (requestId !== serverFilterRequestId) return false;
+        if (requestId !== serverFilterRequestId || !tbody.isConnected) return false;
         tbody.innerHTML = '<tr><td colspan="10" class="empty-row"><span>加载失败：' + escapeServerHtml(error.message) + '</span></td></tr>';
         return false;
       });
@@ -968,34 +968,12 @@ function initServerListFilters() {
   var groupFilter = document.getElementById('filterGroup');
   var resourceFilter = document.getElementById('filterResourceType');
   var osFilter = document.getElementById('filterOsType');
-  var searchButton = document.querySelector('.server-search-btn');
-  var resetButton = document.querySelector('.server-filter-fields .btn-secondary');
-  if (!tbody) return;
-  if (keywordInput && keywordInput.dataset.filterBound !== '1') {
-    keywordInput.addEventListener('input', applyServerFilters);
-    keywordInput.addEventListener('keydown', function(event) {
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        applyServerFilters();
-      }
-    });
-    keywordInput.dataset.filterBound = '1';
+  if (!tbody || !keywordInput || keywordInput.dataset.filterBound === '1') return;
+  keywordInput.addEventListener('input', applyServerFilters);
+  keywordInput.dataset.filterBound = '1';
+  if (keywordInput.value.trim() || [groupFilter, resourceFilter, osFilter].some(select => select && select.value)) {
+    applyServerFilters();
   }
-  [groupFilter, resourceFilter, osFilter].forEach(function(select) {
-    if (select && select.dataset.filterBound !== '1') {
-      select.addEventListener('change', applyServerFilters);
-      select.dataset.filterBound = '1';
-    }
-  });
-  if (searchButton && searchButton.dataset.filterBound !== '1') {
-    searchButton.addEventListener('click', applyServerFilters);
-    searchButton.dataset.filterBound = '1';
-  }
-  if (resetButton && resetButton.dataset.filterBound !== '1') {
-    resetButton.addEventListener('click', resetServerFilters);
-    resetButton.dataset.filterBound = '1';
-  }
-  applyServerFilters();
 }
 
 if (document.readyState === 'loading') {

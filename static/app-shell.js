@@ -10,7 +10,8 @@
   }
 
   function eligible(link) {
-    if (!link || link.target || link.hasAttribute('download')) return false;
+    if (!link || link.classList.contains('menu-dropdown-toggle') ||
+        link.target || link.hasAttribute('download')) return false;
     var url = new URL(link.href, location.href);
     return url.origin === location.origin && !url.search && !url.hash && url.pathname !== '/profile';
   }
@@ -115,21 +116,16 @@
   document.addEventListener('click', function(event) {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     var link = event.target.closest && event.target.closest('.sidebar a[href]');
-    if (!eligible(link)) return;
+    if (navigating || !eligible(link)) return;
     var path = new URL(link.href, location.href).pathname;
     if (path === location.pathname) return;
     event.preventDefault(); navigate(path, true);
   });
-  document.addEventListener('pointerover', function(event) {
-    var link = event.target.closest && event.target.closest('.sidebar a[href]');
-    if (eligible(link)) fetchPage(new URL(link.href, location.href).pathname).catch(function() {});
+  window.addEventListener('popstate', function() {
+    if (navigating) {
+      location.reload();
+      return;
+    }
+    navigate(pagePath(location), false);
   });
-  function prefetchMenus() {
-    document.querySelectorAll('.sidebar a[href]').forEach(function(link) {
-      if (eligible(link)) fetchPage(new URL(link.href, location.href).pathname).catch(function() {});
-    });
-  }
-  if ('requestIdleCallback' in window) requestIdleCallback(prefetchMenus, {timeout: 1500});
-  else setTimeout(prefetchMenus, 300);
-  window.addEventListener('popstate', function() { navigate(pagePath(location), false); });
 }());

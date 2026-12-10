@@ -929,10 +929,17 @@ def repair(incident, check, decrypt_credentials):
             models.record_operation_audit(incident["actor"], server, command, actual, error=detail if actual != "success" else "")
 
 
+QUEUED_INCIDENT_SQL = """SELECT i.* FROM monitor_incidents i JOIN monitor_checks c ON c.id=i.check_id
+    WHERE c.enabled=1 AND i.status=? ORDER BY i.id LIMIT 1"""
+
+
 def tick_incidents(decrypt_credentials, queued_status):
+    # Close the read connection before claiming, then recheck under the write lock.
+    with db() as conn:
+        if not conn.execute(QUEUED_INCIDENT_SQL, (queued_status,)).fetchone():
+            return False
     with db(write=True) as conn:
-        job = conn.execute("""SELECT i.* FROM monitor_incidents i JOIN monitor_checks c ON c.id=i.check_id
-            WHERE c.enabled=1 AND i.status=? ORDER BY i.id LIMIT 1""", (queued_status,)).fetchone()
+        job = conn.execute(QUEUED_INCIDENT_SQL, (queued_status,)).fetchone()
         if not job:
             return False
         check = conn.execute("SELECT * FROM monitor_checks WHERE id=?", (job["check_id"],)).fetchone()
@@ -954,12 +961,18 @@ def tick_incidents(decrypt_credentials, queued_status):
     return True
 
 
+EXPIRED_VERIFICATION_SQL = """SELECT i.*, c.notify FROM monitor_incidents i JOIN monitor_checks c ON c.id=i.check_id
+    WHERE i.status='verifying' AND i.auto=1 AND
+    i.verify_after + MAX(120, (c.recovery_limit - 1) * (c.interval_seconds + 10) + 15)<=?"""
+
+
 def expire_auto_verification():
+    now = time.time()
+    with db() as conn:
+        if not conn.execute(EXPIRED_VERIFICATION_SQL + " LIMIT 1", (now,)).fetchone():
+            return
     with db(write=True) as conn:
-        waiting = conn.execute("""SELECT i.*, c.notify FROM monitor_incidents i JOIN monitor_checks c ON c.id=i.check_id
-            WHERE i.status='verifying' AND i.auto=1 AND
-            i.verify_after + MAX(120, (c.recovery_limit - 1) * (c.interval_seconds + 10) + 15)<=?""",
-                               (time.time(),)).fetchall()
+        waiting = conn.execute(EXPIRED_VERIFICATION_SQL, (now,)).fetchall()
         for incident in waiting:
             conn.execute("UPDATE monitor_incidents SET status='pending' WHERE id=?", (incident["id"],))
             reason = f"自动修复复检超时，尚未确认恢复。{incident['latest']}"

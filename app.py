@@ -3105,7 +3105,13 @@ def run_inspection(run_id: str, project_name: str, inspector: str, report_format
 def queue_worker_loop(worker_index):
     logger.info("任务队列工作线程启动: worker-%s", worker_index)
     while True:
-        job = claim_next_inspection_run()
+        try:
+            job = claim_next_inspection_run()
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 0xff != sqlite3.SQLITE_BUSY:
+                raise
+            logger.warning("巡检队列暂时无法获得数据库写锁，稍后重试: worker-%s", worker_index)
+            job = None
         if not job:
             _queue_wakeup.wait(1)
             _queue_wakeup.clear()

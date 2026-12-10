@@ -81,6 +81,8 @@ docker compose ps
 
 生产容器使用 Gunicorn 单 worker、多线程模式。单 worker 是有意设置：巡检队列、定时调度器和状态监控都是进程内线程，多 worker 会重复启动这些后台服务。`data/.ops_aes_key` 必须与 `data/ops.db` 一起备份，容器重建时会自动沿用。
 
+旧库升级时，先停止所有使用同一 `data/` 的旧容器或进程，再完整备份该目录（含隐藏密钥、知识库附件及可能存在的 SQLite WAL 文件）。将 `data/` 放在运行服务器的本地文件系统上，确保仅一个应用实例使用该目录。导入修复后的镜像后，在运行服务器的 Compose 目录执行 `docker compose up -d --force-recreate ops-inspection`，再用 `docker compose logs --since 10m ops-inspection` 检查启动和数据库日志。
+
 ## 说明
 
 - 阈值默认为 80%，可通过环境变量调整：`OPS_CPU_THRESHOLD`/`OPS_MEM_THRESHOLD`/`OPS_DISK_THRESHOLD`。磁盘巡检的阈值与开关另有一组 `OPS_DISK_*` 环境变量（增长量、突增、写满天数、inode、基线时长、快照保留天数、排除名单等），默认值见 `config.py` 与 [docs/磁盘巡检增强方案.md](docs/磁盘巡检增强方案.md) §7。

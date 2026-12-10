@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -480,6 +481,34 @@ class DurableQueueTests(unittest.TestCase):
     def tearDown(self):
         models.SQLITE_PATH = self.old_path
         self.temp_dir.cleanup()
+
+    def test_idle_pollers_do_not_compete_for_an_existing_write_lock(self):
+        get_conn = models.get_conn
+
+        def short_timeout_conn():
+            conn = get_conn()
+            conn.execute("PRAGMA busy_timeout=50")
+            return conn
+
+        with contextlib.closing(sqlite3.connect(models.SQLITE_PATH)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch.object(models, "get_conn", side_effect=short_timeout_conn):
+                self.assertIsNone(models.claim_next_inspection_run())
+                self.assertFalse(monitoring.tick_incidents(None, "queued"))
+                self.assertFalse(monitoring.tick_incidents(None, "repair_queued"))
+                monitoring.expire_auto_verification()
+
+    def test_concurrent_workers_claim_a_run_once(self):
+        self.assertTrue(models.create_inspection_run("run-1", "daily", "manual", {}))
+        ready = threading.Barrier(2)
+
+        def claim():
+            ready.wait(timeout=5)
+            return models.claim_next_inspection_run()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [job for job in pool.map(lambda _: claim(), range(2)) if job]
+        self.assertEqual([(job["run_id"], job["attempts"]) for job in jobs], [("run-1", 1)])
 
     def test_queue_claim_progress_and_completion_are_persistent(self):
         payload = {"task_name": "daily", "project_name": "ops"}

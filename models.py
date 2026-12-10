@@ -537,10 +537,9 @@ CREATE INDEX IF NOT EXISTS monitor_delivery_pending ON monitor_delivery(incident
 
 def get_conn():
     os.makedirs(os.path.dirname(SQLITE_PATH), exist_ok=True)
-    conn = sqlite3.connect(SQLITE_PATH, timeout=30, check_same_thread=False)
+    conn = sqlite3.connect(SQLITE_PATH, timeout=5, check_same_thread=False)
     conn.execute("PRAGMA encoding='UTF-8'")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -1851,21 +1850,24 @@ def create_inspection_run(run_id: str, task_name: str, source: str, payload: dic
     return inserted
 
 
+NEXT_INSPECTION_RUN_SQL = """
+    SELECT * FROM inspection_runs
+    WHERE status='queued' AND attempts < max_attempts
+      AND (next_retry_at IS NULL OR next_retry_at <= ?)
+    ORDER BY created_at, id LIMIT 1
+"""
+
+
 def claim_next_inspection_run():
     conn = get_conn()
     conn.row_factory = row_to_dict
     cur = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
+        if not cur.execute(NEXT_INSPECTION_RUN_SQL, (now,)).fetchone():
+            return None
         cur.execute("BEGIN IMMEDIATE")
-        cur.execute("""
-            SELECT * FROM inspection_runs
-            WHERE status='queued' AND attempts < max_attempts
-              AND (next_retry_at IS NULL OR next_retry_at <= ?)
-            ORDER BY created_at, id
-            LIMIT 1
-        """, (now,))
-        job = cur.fetchone()
+        job = cur.execute(NEXT_INSPECTION_RUN_SQL, (now,)).fetchone()
         if not job:
             conn.commit()
             return None
