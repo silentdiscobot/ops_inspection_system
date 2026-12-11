@@ -162,6 +162,31 @@ def announce(conn, check, incident, reason):
                      (time.time(), incident["id"]))
 
 
+def handoff_auto_repair(conn, check, incident, reason):
+    conn.execute("UPDATE monitor_incidents SET status='pending' WHERE id=?", (incident["id"],))
+    add_event(conn, incident["id"], "自动修复已转人工", f"{reason}。")
+    announce(conn, check, incident, f"{reason}，请人工处理。")
+
+
+def ai_auto_repair_enabled(conn):
+    row = conn.execute("SELECT ai_auto_repair FROM monitor_settings WHERE id=1").fetchone()
+    return bool(row["ai_auto_repair"]) if row else config.MONITOR_AI_AUTO_REPAIR
+
+
+def save_ai_auto_repair(conn, value):
+    if value not in ("0", "1"):
+        raise ValueError("请选择开启或关闭 AI 自动修复")
+    enabled = value == "1"
+    conn.execute("""INSERT INTO monitor_settings(id, ai_auto_repair) VALUES(1,?)
+        ON CONFLICT(id) DO UPDATE SET ai_auto_repair=excluded.ai_auto_repair""", (enabled,))
+    if not enabled:
+        incidents = conn.execute("""SELECT * FROM monitor_incidents
+            WHERE auto=1 AND attempted=0 AND status IN ('repair_queued', 'repairing')""").fetchall()
+        for incident in incidents:
+            check = conn.execute("SELECT * FROM monitor_checks WHERE id=?", (incident["check_id"],)).fetchone()
+            handoff_auto_repair(conn, check, incident, "自动修复已停用")
+
+
 def reminder_intervals(conn):
     intervals = dict.fromkeys(RULE_LEVELS, 0)
     intervals.update({row["severity"]: row["interval_minutes"] for row in conn.execute(
@@ -736,7 +761,17 @@ def collect_evidence(check, incident, server, service, decrypt_credentials):
             for entry in evidence["同主机独立监控"]:
                 entry["last_probe"] = timestamp(entry["last_probe"])
     match = SYSTEMD_RESTART.fullmatch(restart_command(service))
-    if match:
+    if check["kind"] == "server" and check["ai_enabled"] and config.AI_ENABLED:
+        try:
+            with closing(ssh_session(server, decrypt_credentials)) as ssh:
+                for metric, label in RESOURCE_LABELS.items():
+                    path = check["path"] if metric == check["protocol"] == "disk" else ""
+                    usage, _ = resource_usage(ssh, metric, path)
+                    if usage is not None:
+                        evidence[f"当前{label}（%）"] = usage
+        except Exception as exc:
+            evidence["服务器取证失败"] = type(exc).__name__
+    elif match:
         try:
             with closing(ssh_session(server, decrypt_credentials)) as ssh:
                 evidence["systemd 状态"] = systemd_state(ssh, match[1])
@@ -805,17 +840,22 @@ def diagnose(incident, check, decrypt_credentials):
     with db(write=True) as conn:
         current = conn.execute("SELECT * FROM monitor_incidents WHERE id=?", (incident["id"],)).fetchone()
         fresh = conn.execute("SELECT * FROM monitor_checks WHERE id=?", (check["id"],)).fetchone()
-        if current["status"] != "diagnosing":
+        if current["status"] != "diagnosing" or fresh["revision"] != check["revision"] or not fresh["enabled"]:
             return
-        conn.execute("UPDATE monitor_incidents SET evidence=?, diagnosis=? WHERE id=?",
-                     (json.dumps(evidence, ensure_ascii=False), json.dumps(diagnosis, ensure_ascii=False), incident["id"]))
+        conn.execute("UPDATE monitor_incidents SET evidence=?, diagnosis=?, diagnosis_source=? WHERE id=?",
+                     (json.dumps(evidence, ensure_ascii=False), json.dumps(diagnosis, ensure_ascii=False),
+                      "ai" if ai_ok else "rules", incident["id"]))
         add_event(conn, incident["id"], "AI 诊断完成" if ai_ok else "传统运维诊断完成",
                   diagnosis.get("service_status") or "已保存诊断依据、修复建议及复检条件。")
         reason = "该检查尚未授权自动修复。"
         if current["threshold_alert"]:
             reason = "指标达到告警阈值，请核对指标变化。"
         elif fresh["auto_pin"]:
-            if (not server or not service or service.get("status") != "运行中"
+            if not ai_ok:
+                reason = "本次由传统运维规则完成诊断。"
+            elif not ai_auto_repair_enabled(conn):
+                reason = "系统自动修复开关已关闭。"
+            elif (not server or not service or service.get("status") != "运行中"
                     or fresh["auto_pin"] != restart_pin(server, command)):
                 reason = "台账目标、服务状态或登记命令不再满足自动修复条件。"
             elif (evidence.get("systemd 状态") not in RESTARTABLE_STATES or
@@ -862,6 +902,12 @@ def finish_repair(incident, check, status, message):
 
 
 def repair(incident, check, decrypt_credentials):
+    if incident["auto"]:
+        with db() as conn:
+            enabled = ai_auto_repair_enabled(conn)
+        if not (enabled and config.AI_ENABLED and check["ai_enabled"] and incident["diagnosis_source"] == "ai"):
+            finish_repair(incident, check, "pending", "自动修复已停用或缺少本次 AI 诊断，请人工核对。")
+            return
     server, service = get_target(check)
     command = restart_command(service)
     match = SYSTEMD_RESTART.fullmatch(command)
@@ -898,20 +944,28 @@ def repair(incident, check, decrypt_credentials):
                     finish_repair(incident, check, "pending", "执行前发现业务关联异常，或无法确认重启的影响范围。")
                     return
             with db(write=True) as conn:
-                current = conn.execute("SELECT status FROM monitor_incidents WHERE id=?", (incident["id"],)).fetchone()
+                current = conn.execute("SELECT status, attempted FROM monitor_incidents WHERE id=?",
+                                       (incident["id"],)).fetchone()
                 if current["status"] != "repairing":
                     return
-                if incident["auto"] and conn.execute("""SELECT 1 FROM monitor_incidents i
+                fresh = conn.execute("SELECT enabled, revision FROM monitor_checks WHERE id=?", (check["id"],)).fetchone()
+                if current["attempted"] or not fresh["enabled"] or fresh["revision"] != check["revision"]:
+                    blocked_reason = "检查配置已变更或已有执行记录，请重新核对。"
+                elif incident["auto"] and (not ai_auto_repair_enabled(conn) or not config.AI_ENABLED
+                                          or time.time() - incident["opened_at"] >= 120):
+                    blocked_reason = "自动修复已停用或处置窗口已过期。"
+                elif incident["auto"] and conn.execute("""SELECT 1 FROM monitor_incidents i
                         JOIN monitor_checks c ON c.id=i.check_id WHERE i.attempted=1 AND i.id<>?
                         AND c.kind='service' AND c.asset_id=? AND i.repair_after>=? LIMIT 1""",
                         (incident["id"], check["asset_id"], time.time() - 900)).fetchone():
+                    blocked_reason = "该服务处于修复冷却期，请人工核对。"
                     add_event(conn, incident["id"], "命中修复冷却期", "该服务最近 15 分钟已有一次修复尝试。")
                 else:
                     conn.execute("UPDATE monitor_incidents SET attempted=1, repair_after=? WHERE id=?",
                                  (time.time(), incident["id"]))
                     may_have_dispatched = True
             if not may_have_dispatched:
-                finish_repair(incident, check, "pending", "该服务处于修复冷却期，请人工核对。")
+                finish_repair(incident, check, "pending", blocked_reason)
                 return
             started = time.monotonic()
             exit_code, _ = remote_command(ssh, command, dispatched, timeout=30)
@@ -943,11 +997,16 @@ def tick_incidents(decrypt_credentials, queued_status):
         if not job:
             return False
         check = conn.execute("SELECT * FROM monitor_checks WHERE id=?", (job["check_id"],)).fetchone()
-        if job["status"] == "repair_queued" and job["auto"] and time.time() - job["opened_at"] >= 120:
-            conn.execute("UPDATE monitor_incidents SET status='pending' WHERE id=?", (job["id"],))
-            add_event(conn, job["id"], "自动修复已转人工", "自动处置窗口已过期。")
-            announce(conn, check, job, "自动处置窗口已过期，请人工处理。")
-            return True
+        if job["status"] == "repair_queued" and job["auto"]:
+            if not ai_auto_repair_enabled(conn) or not config.AI_ENABLED:
+                handoff_auto_repair(conn, check, job, "自动修复已停用")
+                return True
+            if job["diagnosis_source"] != "ai":
+                handoff_auto_repair(conn, check, job, "缺少本次 AI 诊断")
+                return True
+            if time.time() - job["opened_at"] >= 120:
+                handoff_auto_repair(conn, check, job, "自动处置窗口已过期")
+                return True
         state = "diagnosing" if job["status"] == "queued" else "repairing"
         conn.execute("UPDATE monitor_incidents SET status=? WHERE id=?", (state, job["id"]))
     try:

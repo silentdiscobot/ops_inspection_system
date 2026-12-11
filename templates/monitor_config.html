@@ -44,10 +44,11 @@
         <label><input type="checkbox" name="ai"{% if not edit or edit.ai_enabled %} checked{% endif %}> 优先由已配置的 AI 大模型诊断</label>
         <small>关闭此选项或大模型不可用时，使用传统运维规则诊断。</small>
         <label><input type="checkbox" name="notify"{% if edit and edit.notify %} checked{% endif %}> 发送告警通知</label>
-        <small>{{ ('已启用渠道 · ' ~ channels|join('、')) if channels else '暂无已启用的渠道。' }} <a href="{{ url_for('monitor_notifications') }}">消息通知配置</a></small>
+        <small>{{ ('已启用渠道 · ' ~ channels|join('、')) if channels else '暂无已启用的渠道。' }} <a href="{{ url_for('monitor_notifications') }}">监控配置项</a></small>
         {% if kind == 'service' %}
         <label><input type="checkbox" name="auto"{% if edit and edit.auto_pin %} checked{% endif %}> 已确认可独立重启，允许可用性故障自动修复</label>
         <small>适用于台账已登记单个 systemd 服务重启命令的检查。系统会核对服务依赖和关联监控。响应时间阈值告警进入人工处理。</small>
+        {% if not auto_repair_enabled %}<small>系统自动修复开关当前关闭，已登记的授权暂不执行。</small>{% endif %}
         {% endif %}
       </div>
       <p data-monitor-error role="alert" class="monitor-error"></p>

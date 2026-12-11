@@ -6,13 +6,11 @@
     <h1 class="page-title">{{ heading }}</h1>
     <p class="page-subtitle">{{ '通过 SSH 或 TCP 检查服务器连通性，通过 SSH 采集 Linux 资源使用率。' if kind == 'server' else '监控 HTTP、HTTPS 和 TCP 服务的可用性与响应耗时。' }}</p>
   </div>
+  {% if kind == 'service' %}
   <div class="monitor-actions">
-    {% if kind == 'server' %}
-    <a class="btn btn-primary" href="{{ url_for('monitor_rules_page') }}">阈值规则</a>
-    {% else %}
     <a class="btn btn-primary" href="{{ url_for('monitor_config_page', category=category, state=selected or none) }}">新增服务检查</a>
-    {% endif %}
   </div>
+  {% endif %}
 </div>
 {% include "monitor_snapshot.html" %}
 {% endblock %}

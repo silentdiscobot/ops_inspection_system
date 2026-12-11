@@ -4656,9 +4656,11 @@ def monitor_config_page(category):
     if kind == "server" and edit is None:
         return redirect(url_for("monitor_rules_page"))
     choices = monitoring.PROTOCOLS[kind]
+    with monitoring.db() as conn:
+        auto_repair_enabled = monitoring.ai_auto_repair_enabled(conn)
     return render_template(
         "monitor_config.html", kind=kind, category=category, names=monitor_asset_names(kind),
-        edit=edit, channels=monitoring.channel_names(),
+        edit=edit, channels=monitoring.channel_names(), auto_repair_enabled=auto_repair_enabled,
         protocols={name: monitoring.PROTOCOL_LABELS[name] for name in choices},
         resource_labels=monitoring.RESOURCE_LABELS, selected=request.args.get("state"),
     )
@@ -4708,8 +4710,6 @@ def monitor_rule_config():
 @role_required(["admin"])
 def monitor_notifications():
     with monitoring.db() as conn:
-        channels = conn.execute("SELECT id,name,kind,enabled FROM monitor_notification_channels ORDER BY id").fetchall()
-        reminder_intervals = monitoring.reminder_intervals(conn)
         edit = None
         if "edit" in request.args:
             row = conn.execute("SELECT * FROM monitor_notification_channels WHERE id=?",
@@ -4717,10 +4717,16 @@ def monitor_notifications():
             if not row:
                 abort(404)
             edit = monitor_channels.public_channel(row)
-    return render_template("monitor_notifications.html", channels=channels, edit=edit,
-                           types=monitor_channels.TYPES, smtp_security=monitor_channels.SMTP_SECURITY,
+        if edit or request.args.get("new") == "1":
+            return render_template("monitor_channel_editor.html", edit=edit, types=monitor_channels.TYPES,
+                                   smtp_security=monitor_channels.SMTP_SECURITY)
+        channels = conn.execute("SELECT id,name,kind,enabled FROM monitor_notification_channels ORDER BY id").fetchall()
+        reminder_intervals = monitoring.reminder_intervals(conn)
+        auto_repair_enabled = monitoring.ai_auto_repair_enabled(conn)
+    return render_template("monitor_notifications.html", channels=channels, types=monitor_channels.TYPES,
                            levels=monitoring.RULE_LEVELS, reminder_intervals=reminder_intervals,
                            recommended_intervals=monitoring.RECOMMENDED_REMINDER_MINUTES,
+                           auto_repair_enabled=auto_repair_enabled,
                            deployment=monitoring.deployment_channels())
 
 
@@ -4729,21 +4735,30 @@ def monitor_notifications():
 @role_required(["admin"])
 def api_monitor_notifications():
     action = request.form.get("action")
+    target_type = "monitor_notification"
+    detail = ""
     try:
         with monitoring.db(write=True) as conn:
             if action == "delete":
                 monitor_channels.delete_channel(conn, int(request.form.get("channel_id", "")))
             elif action == "save_reminders":
                 monitoring.save_reminder_intervals(conn, request.form)
+            elif action == "save_ai_auto_repair":
+                value = request.form.get("ai_auto_repair", "0")
+                monitoring.save_ai_auto_repair(conn, value)
+                target_type = "monitor_settings"
+                detail = "开启" if value == "1" else "关闭"
             else:
                 monitor_channels.save_channel(conn, request.form)
     except sqlite3.IntegrityError:
         return jsonify(ok=False, message="此通知渠道名称已存在"), 409
     except ValueError as exc:
         return jsonify(ok=False, message=str(exc) if "invalid literal" not in str(exc) else "请核对必填项及数字格式"), 400
-    audit_action = {"delete": "monitor_notification_delete", "save_reminders": "monitor_notification_reminders"}
-    record_audit(session["username"], audit_action.get(action, "monitor_notification_save"),
-                 result="success", target_type="monitor_notification")
+    audit_action = {"delete": "monitor_notification_delete", "save_reminders": "monitor_notification_reminders",
+                    "save_ai_auto_repair": "monitor_ai_auto_repair"}
+    operation = audit_action.get(action, "monitor_notification_save")
+    logger.info("监控配置已更新 operation=%s", operation)
+    record_audit(session["username"], operation, result="success", target_type=target_type, detail=detail)
     return jsonify(ok=True, redirect=url_for("monitor_notifications"))
 
 

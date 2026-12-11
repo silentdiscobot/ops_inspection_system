@@ -4966,7 +4966,7 @@ h3.ai-md-heading{font-size:15.5px}
 .monitor-stat strong { font-size: 1.65rem; font-variant-numeric: tabular-nums; line-height: 1.15; }
 .monitor-stat:hover, .monitor-stat[aria-current] { border-color: #547ab4; background: #edf4ff; color: #244b87; }
 .monitor-stat.healthy strong { color: #14603d; }
-.monitor-stat.alert strong { color: #912521; }
+.monitor-stat.is-alert strong { color: #912521; }
 .monitor-stat.observing strong, .monitor-stat.stale strong { color: #794700; }
 .monitor-table .monitor-empty { padding: 2rem 1rem; color: #475569; text-align: center; }
 .monitor-rule-note { margin: .75rem 0 0; font-size: .85rem; }
@@ -4981,14 +4981,86 @@ h3.ai-md-heading{font-size:15.5px}
 .monitor-options { display: grid; justify-items: start; gap: .65rem; margin-top: 1rem; }
 .monitor-options label:has(textarea) { width: min(100%, 48rem); }
 .monitor-state, .monitor-count { display: inline-block; border-radius: .4rem; padding: .2rem .45rem; background: #e8eefb; color: #284367; font-size: .8rem; }
+.monitor-service-checks .monitor-state { min-inline-size: 4.25rem; text-align: center; white-space: nowrap; }
 .monitor-count[hidden] { display: none; }
 .monitor-state.good, .monitor-state.healthy { color: #14603d; background: #dbf5e6; }
-.monitor-state.bad, .monitor-state.alert, .monitor-count { color: #912521; background: #fde8e5; }
+.monitor-state.bad, .monitor-state.is-alert, .monitor-count { color: #912521; background: #fde8e5; }
 .monitor-state.observing, .monitor-state.stale { color: #794700; background: #fff1cd; }
 .monitor-state.paused { color: #475569; background: #e9edf3; }
 .monitor-state.warning { color: #794700; background: #fff1cd; }
 .monitor-state.severe { color: #8b350a; background: #ffe1c8; }
 .monitor-state.critical { color: #912521; background: #fde8e5; }
+.monitor-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .75rem 1rem;
+}
+.monitor-settings-row .monitor-muted { margin: 0; }
+.monitor-settings-subtitle { margin: 0 0 .35rem; font-size: 1rem; font-weight: 600; }
+.monitor-settings-switch-control { flex: 0 0 auto; }
+.monitor-settings-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: .65rem;
+  cursor: pointer;
+}
+.monitor-settings-switch input {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 2.55rem;
+  height: 1.4rem;
+  margin: 0;
+  border: 1px solid #66788a;
+  border-radius: 1rem;
+  background: radial-gradient(circle at .68rem 50%, #fff .42rem, transparent .44rem) #66788a;
+  cursor: pointer;
+}
+.monitor-settings-switch input:checked {
+  border-color: #1574c5;
+  background: radial-gradient(circle at calc(100% - .68rem) 50%, #fff .42rem, transparent .44rem) #1574c5;
+}
+.monitor-settings-switch input:focus-visible {
+  outline: 2px solid #1574c5;
+  outline-offset: 3px;
+}
+.monitor-settings-switch input:disabled { cursor: wait; opacity: .65; }
+.monitor-settings-feedback { margin: .3rem 0 0; color: #306348; font-size: .85rem; }
+.monitor-settings-feedback:empty { margin: 0; }
+.monitor-settings-feedback.monitor-error { color: #912521; }
+.monitor-settings-reminders {
+  margin-top: 1.15rem;
+  padding-top: 1.15rem;
+  border-top: 1px solid var(--lingtu-line);
+}
+.monitor-settings-reminders .monitor-section,
+.monitor-channel-fields ~ .monitor-section { margin-bottom: 0; }
+.monitor-settings-intervals { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.monitor-channel-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.monitor-channel-recipients { grid-column: 1 / -1; }
+.monitor-form-section[data-channel-kind] > label { display: block; }
+.monitor-settings-channel-list { margin: 0; padding: 0; list-style: none; }
+.monitor-settings-channel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem .85rem;
+  padding: .75rem 0;
+  border-top: 1px solid var(--lingtu-line);
+}
+.monitor-settings-channel:last-child { padding-bottom: 0; }
+.monitor-settings-channel-name { display: grid; flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.monitor-settings-channel-name small { color: #475569; }
+@media (max-width: 760px) {
+  .monitor-settings-intervals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .monitor-channel-fields { grid-template-columns: minmax(0, 1fr); }
+}
+@media (forced-colors: active) {
+  .monitor-settings-switch input { appearance: auto; width: 1.4rem; background: none; }
+}
 body:has(> main > .home-dashboard),
 main:has(> .home-dashboard) {
   min-height: 100dvh;

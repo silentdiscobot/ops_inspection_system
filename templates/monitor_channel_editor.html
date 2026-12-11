@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% set heading = '编辑渠道' if edit else '新增渠道' %}
+{% block title %}{{ heading }} · 灵兔洞察系统{% endblock %}
+{% block content %}
+{% set return_url = url_for('monitor_notifications', _anchor='notification-channels') %}
+<div class="page-header monitor-page-header">
+  <h1 class="page-title">{{ heading }}</h1>
+  <a class="btn btn-outline" href="{{ return_url }}">返回监控配置项</a>
+</div>
+<div class="monitor-layout">
+  <section class="card" aria-labelledby="monitor-channel-config-title">
+    <div class="card-header"><h2 class="card-title" id="monitor-channel-config-title">渠道配置</h2></div>
+    <form class="card-body" method="post" action="{{ url_for('api_monitor_notifications') }}" data-monitor-form>
+      {% if edit %}<input type="hidden" name="channel_id" value="{{ edit.id }}">{% endif %}
+      <div class="monitor-fields monitor-channel-fields">
+        <label>渠道名称 <input class="form-control" name="name" maxlength="80" required value="{{ edit.name if edit else '' }}"></label>
+        <label>渠道类型 <select class="form-select" name="kind" id="monitorChannelType">
+            {% for code, label in types.items() %}<option value="{{ code }}"{% if edit and edit.kind == code %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select></label>
+      </div>
+      <fieldset class="monitor-form-section" data-channel-kind="wecom feishu dingtalk generic"{% if edit and edit.kind == 'email' %} hidden{% endif %}>
+        <legend>Webhook 设置</legend>
+        <label>Webhook 地址
+          <input class="form-control" name="webhook_url" type="password" maxlength="2048" autocomplete="new-password"
+                 placeholder="{{ '留空保留原地址' if edit else 'https://…' }}"{% if not edit %} data-monitor-required required{% endif %}>
+        </label>
+      </fieldset>
+      <fieldset class="monitor-form-section" data-channel-kind="email"{% if not edit or edit.kind != 'email' %} hidden{% endif %}>
+        <legend>SMTP 设置</legend>
+        <div class="monitor-fields monitor-channel-fields">
+          <label>SMTP 主机 <input class="form-control" name="smtp_host" maxlength="253" data-monitor-required value="{{ edit.host|default('') }}"></label>
+          <label>端口 <input class="form-control" type="number" name="smtp_port" min="1" max="65535" value="{{ edit.port|default('') }}" placeholder="STARTTLS 587／SSL/TLS 465"></label>
+          <label>加密方式 <select class="form-select" name="smtp_security">
+            {% for code, label in smtp_security.items() %}<option value="{{ code }}"{% if edit and edit.security == code %} selected{% endif %}>{{ label }}</option>{% endfor %}
+          </select></label>
+          <label>发件邮箱 <input class="form-control" type="email" name="email_from" data-monitor-required value="{{ edit.sender|default('') }}"></label>
+          <label>SMTP 用户名 <input class="form-control" name="smtp_username" autocomplete="off" value="{{ edit.username|default('') }}"></label>
+          <label>密码或授权码 <input class="form-control" type="password" name="smtp_password" autocomplete="new-password" placeholder="{{ '留空保留原授权码' if edit else '' }}"></label>
+          <label class="monitor-channel-recipients">收件邮箱
+            <input class="form-control" type="email" name="email_to" data-monitor-required value="{{ edit.recipients|default([])|join(', ') }}" placeholder="多个地址用逗号分隔" multiple>
+          </label>
+        </div>
+      </fieldset>
+      <div class="monitor-options">
+        <label class="monitor-settings-switch">
+          <span>启用渠道</span>
+          <input type="checkbox" role="switch" name="enabled"{% if not edit or edit.enabled %} checked{% endif %}>
+        </label>
+      </div>
+      <p data-monitor-error role="alert" class="monitor-error"></p>
+      <div class="monitor-actions monitor-section">
+        <button type="submit" class="btn btn-primary">保存渠道</button>
+        <a class="btn btn-outline" href="{{ return_url }}">取消</a>
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}

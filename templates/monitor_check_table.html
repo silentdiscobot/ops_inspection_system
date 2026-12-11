@@ -1,5 +1,5 @@
 <div class="table-responsive">
-  <table class="table align-middle monitor-table">
+  <table class="table align-middle monitor-table{% if not per_server %} monitor-service-checks{% endif %}">
     <thead><tr><th>{{ '监控项' if per_server else '资产与监控项' }}</th><th>告警规则</th><th>当前状态</th><th>最新读数</th><th>通知及处置</th><th>操作</th></tr></thead>
     <tbody>
     {% for check in checks %}
@@ -16,7 +16,7 @@
           <small>连续 {{ check.recovery_limit }} 次通过恢复</small>
         </td>
         <td>
-          <span class="monitor-state {{ check.state }}">{{ states[check.state] }}</span>
+          <span class="monitor-state {{ 'is-alert' if check.state == 'alert' else check.state }}">{{ states[check.state] }}</span>
           {% if check.incident_id %}<small><a href="{{ url_for('monitor_incident_page', incident_id=check.incident_id) }}">#{{ check.incident_id }} · {{ incident_states[check.incident_status] }}</a></small>
           {% if check.enabled and check.ok %}<small>恢复进度 {{ [check.successes, check.recovery_limit]|min }}/{{ check.recovery_limit }}</small>{% endif %}
           {% elif check.state == 'observing' %}<small>异常进度 {{ check.failures }}/{{ check.failure_limit }}</small>{% endif %}

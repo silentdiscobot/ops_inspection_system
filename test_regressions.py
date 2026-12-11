@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import openpyxl
 
@@ -5676,6 +5676,8 @@ class MonitoringTests(AiTestBase):
     def test_standalone_monitor_configuration_pages(self):
         server_page = self.client.get("/monitor/servers").get_data(as_text=True)
         self.assertIn('href="/monitor/servers/rules"', server_page)
+        self.assertIn('<span class="menu-text">阈值规则</span>', server_page)
+        self.assertNotIn('href="/monitor/servers/rules">阈值规则</a>', server_page)
         self.assertNotIn('name="cpu_threshold"', server_page)
         config_page = self.client.get("/monitor/servers/rules/config").get_data(as_text=True)
         for metric in ("cpu", "memory", "disk"):
@@ -5687,6 +5689,13 @@ class MonitoringTests(AiTestBase):
         self.assertNotIn('name="cpu_threshold"', service_page)
         self.login("operator")
         self.assertEqual(self.client.get("/monitor/servers/rules/config").status_code, 403)
+
+    def test_service_alert_keeps_its_filter_without_using_global_alert_styles(self):
+        monitoring.save_check("service", {**self.form, "failures": "1"})
+        self.report(False, "HTTP 503")
+        page = self.client.get("/monitor/services?state=alert&view=snapshot").get_data(as_text=True)
+        self.assertIn('class="monitor-stat is-alert" href="/monitor/services?state=alert" aria-current="true"', page)
+        self.assertIn('class="monitor-state is-alert">告警中</span>', page)
 
     def test_threshold_rules_assign_servers_exclusively_and_apply_incident_severity(self):
         second_id = models.add_server("127.0.0.2", 22, "ops", "", name="第二台测试服务器")
@@ -5882,7 +5891,15 @@ class MonitoringTests(AiTestBase):
             self.assertEqual(self.client.post(url, data=webhook).status_code, 403)
             self.assertEqual(self.client.post(url, data=webhook, headers=self.headers).status_code, 200)
             self.assertEqual(self.client.post(url, data=email, headers=self.headers).status_code, 200)
+            overview = self.client.get("/monitor/notifications").get_data(as_text=True)
+            self.assertIn('href="/monitor/notifications?new=1"', overview)
+            self.assertNotIn('id="monitorChannelType"', overview)
+            new_channel = self.client.get("/monitor/notifications?new=1").get_data(as_text=True)
+            self.assertIn('<h1 class="page-title">新增渠道</h1>', new_channel)
+            self.assertIn('id="monitorChannelType"', new_channel)
+            self.assertNotIn('name="ai_auto_repair"', new_channel)
             config_page = self.client.get("/monitor/notifications?edit=2").get_data(as_text=True)
+            self.assertIn('<h1 class="page-title">编辑渠道</h1>', config_page)
             self.assertIn("dev@example.com, ops@example.com", config_page)
             self.assertNotIn("smtp-secret", config_page)
             self.assertNotIn("secret-hook", self.client.get("/monitor/notifications?edit=1").get_data(as_text=True))
@@ -5923,6 +5940,51 @@ class MonitoringTests(AiTestBase):
                       self.client.get("/monitor/notifications").get_data(as_text=True))
         self.login("operator")
         self.assertEqual(self.client.post(path, data=form, headers=self.headers).status_code, 403)
+
+    @patch.object(config, "MONITOR_AI_AUTO_REPAIR", False)
+    @patch.object(monitoring, "channels", return_value={"ops": ("https://example.com/webhook", "generic")})
+    def test_monitor_settings_switch_preserves_ai_diagnosis_and_revokes_queued_repair(self, _channels):
+        url = "/api/monitor/notifications"
+        action = {"action": "save_ai_auto_repair"}
+        self.assertEqual(self.client.post(url, data=action).status_code, 403)
+        self.assertEqual(self.client.post(url, data={**action, "ai_auto_repair": "yes"},
+                                          headers=self.headers).status_code, 400)
+        self.assertEqual(self.client.post(url, data={**action, "ai_auto_repair": "1"},
+                                          headers=self.headers).status_code, 200)
+        page = self.client.get("/monitor/notifications").get_data(as_text=True)
+        self.assertIn('<h1 class="page-title">监控配置项</h1>', page)
+        self.assertIn('name="ai_auto_repair" value="1" checked', page)
+        monitoring.save_check("service", {**self.form, "failures": "1", "auto": "on"})
+        self.report(False, "HTTP 503")
+        evidence = {"systemd 状态": "failed", "systemd 依赖评估": "isolated"}
+        with patch.object(ai_service, "analyze_monitor_incident", return_value={"recommend_restart": True}) as analyze, \
+             patch.object(monitoring, "collect_evidence", return_value=evidence):
+            monitoring.tick_incidents(None, "queued")
+            self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "repair_queued")
+            self.assertEqual(self.client.post(url, data=action, headers=self.headers).status_code, 200)
+            incident = monitoring.incident_detail(1)["incident"]
+            self.assertEqual((incident["status"], incident["attempted"]), ("pending", 0))
+            self.assertFalse(monitoring.tick_incidents(None, "repair_queued"))
+            monitoring.incident_action(1, "retry_ai", {}, "admin")
+            monitoring.tick_incidents(None, "queued")
+            self.assertEqual(analyze.call_count, 2)
+        incident = monitoring.incident_detail(1)["incident"]
+        self.assertEqual((incident["status"], incident["diagnosis_source"]), ("pending", "ai"))
+        self.login("operator")
+        self.assertEqual(self.client.post(url, data=action, headers=self.headers).status_code, 403)
+
+    @patch.object(config, "MONITOR_AI_AUTO_REPAIR", False)
+    def test_server_ai_evidence_uses_read_only_resource_queries_with_repair_off(self):
+        server = {"id": self.server_id, "ip": "127.0.0.1"}
+        check = {"kind": "server", "asset_id": self.server_id, "protocol": "disk", "path": "/data", "ai_enabled": 1}
+        incident = {"latest": "磁盘使用率超限", "opened_at": time.time(), "failures": 1, "target": "测试服务器"}
+        with patch.object(monitoring, "ssh_session") as connect, \
+             patch.object(monitoring, "resource_usage", side_effect=[(5, ""), (20, ""), (95, " (/data)")]) as usage:
+            evidence = monitoring.collect_evidence(check, incident, server, None, None)
+        ssh = connect.return_value
+        self.assertEqual(usage.call_args_list, [call(ssh, "cpu", ""), call(ssh, "memory", ""), call(ssh, "disk", "/data")])
+        self.assertEqual(evidence["当前磁盘使用率（%）"], 95)
+        ssh.close.assert_called_once()
 
     def test_reminders_follow_severity_and_skip_pending_channel_retries(self):
         levels = {"warning": "60", "severe": "30", "critical": "10"}
@@ -6097,6 +6159,7 @@ class MonitoringTests(AiTestBase):
                 self.assertIn("已恢复", send.call_args_list[1].args[0]["message"])
             self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "closed")
 
+    @patch.object(config, "MONITOR_AI_AUTO_REPAIR", True)
     def test_silent_restart_checks_state_then_records_actual_command_and_recovery(self):
         monitoring.save_check("service", {**self.form, "auto": "on"})
         self.report(False, "HTTP 503")
@@ -6131,6 +6194,7 @@ class MonitoringTests(AiTestBase):
         self.assertEqual(detail["incident"]["status"], "closed")
         self.assertEqual(detail["deliveries"], [])
 
+    @patch.object(config, "MONITOR_AI_AUTO_REPAIR", True)
     def test_failed_automatic_repair_notifies_and_cannot_be_replayed(self):
         with patch.dict(os.environ, {"OPS_MONITOR_WEBHOOKS": '{"test":{"url":"https://example.com/webhook"}}'}):
             monitoring.save_check("service", {**self.form, "auto": "on"})
@@ -6168,7 +6232,8 @@ class MonitoringTests(AiTestBase):
         ssh.assert_not_called()
         self.assertEqual(monitoring.incident_detail(1)["incident"]["status"], "pending")
 
-    def test_rules_allow_self_healing_without_ai_but_execution_rechecks_business_impact(self):
+    @patch.object(config, "MONITOR_AI_AUTO_REPAIR", True)
+    def test_traditional_diagnosis_never_queues_automatic_repair(self):
         monitoring.save_check("service", {**self.form, "ai": "", "auto": "on"})
         self.report(False, "HTTP 503")
         self.report(False, "HTTP 503")
@@ -6179,6 +6244,20 @@ class MonitoringTests(AiTestBase):
         analyze.assert_not_called()
         detail = monitoring.incident_detail(1)
         self.assertEqual(detail["diagnosis"]["model"], ai_service.TRADITIONAL_MODEL)
+        self.assertEqual(detail["incident"]["status"], "pending")
+        self.assertFalse(monitoring.tick_incidents(None, "repair_queued"))
+        self.assertEqual(monitoring.pending_count(), 1)
+
+    @patch.object(config, "MONITOR_AI_AUTO_REPAIR", True)
+    def test_auto_repair_rechecks_business_impact(self):
+        monitoring.save_check("service", {**self.form, "auto": "on"})
+        self.report(False, "HTTP 503")
+        self.report(False, "HTTP 503")
+        evidence = {"systemd 状态": "failed", "systemd 依赖评估": "isolated"}
+        with patch.object(ai_service, "analyze_monitor_incident", return_value={"recommend_restart": True}), \
+             patch.object(monitoring, "collect_evidence", return_value=evidence):
+            monitoring.tick_incidents(None, "queued")
+        detail = monitoring.incident_detail(1)
         self.assertEqual(detail["incident"]["status"], "repair_queued")
         self.assertEqual(monitoring.pending_count(), 0)
         with patch.object(monitoring, "probe", return_value=(False, "HTTP 503", "测试服务")), \

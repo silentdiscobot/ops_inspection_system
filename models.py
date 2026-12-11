@@ -483,6 +483,10 @@ CREATE TABLE IF NOT EXISTS monitor_reminder_settings (
     severity TEXT PRIMARY KEY,
     interval_minutes INTEGER NOT NULL CHECK(interval_minutes >= 0)
 );
+CREATE TABLE IF NOT EXISTS monitor_settings (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    ai_auto_repair INTEGER NOT NULL CHECK(ai_auto_repair IN (0, 1))
+);
 CREATE TABLE IF NOT EXISTS monitor_incidents (
     id INTEGER PRIMARY KEY,
     check_id INTEGER NOT NULL REFERENCES monitor_checks(id),
@@ -496,6 +500,7 @@ CREATE TABLE IF NOT EXISTS monitor_incidents (
     severity TEXT NOT NULL DEFAULT '',
     evidence TEXT NOT NULL DEFAULT '{{}}',
     diagnosis TEXT NOT NULL DEFAULT '{{}}',
+    diagnosis_source TEXT NOT NULL DEFAULT '',
     root_cause TEXT NOT NULL DEFAULT '',
     command TEXT NOT NULL DEFAULT '',
     server_id INTEGER,
@@ -591,6 +596,7 @@ def init_db():
             "retired": "INTEGER NOT NULL DEFAULT 0",
         },
         "monitor_incidents": {
+            "diagnosis_source": "TEXT NOT NULL DEFAULT ''",
             "repair_pin": "TEXT NOT NULL DEFAULT ''",
             "threshold_alert": "INTEGER NOT NULL DEFAULT 0",
             "severity": "TEXT NOT NULL DEFAULT ''",

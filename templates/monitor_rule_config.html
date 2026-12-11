@@ -68,7 +68,7 @@
       <div class="monitor-options">
         <label><input type="checkbox" name="ai"{% if not rule or rule.ai_enabled %} checked{% endif %}> 优先由 AI 诊断</label>
         <label><input type="checkbox" name="notify"{% if rule and rule.notify %} checked{% endif %}> 发送告警通知</label>
-        <small>{{ ('已启用渠道 · ' ~ channels|join('、')) if channels else '暂无已启用的渠道。' }} <a href="{{ url_for('monitor_notifications') }}">消息通知配置</a></small>
+        <small>{{ ('已启用渠道 · ' ~ channels|join('、')) if channels else '暂无已启用的渠道。' }} <a href="{{ url_for('monitor_notifications') }}">监控配置项</a></small>
       </div>
     </fieldset>
     <p data-monitor-error role="alert" class="monitor-error"></p>

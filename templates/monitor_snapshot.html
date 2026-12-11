@@ -2,7 +2,7 @@
   {% if kind == 'service' %}
   <nav class="monitor-stats" aria-label="按监控状态筛选">
     {% for state, label in [('', '监控服务器' if kind == 'server' else '全部检查')] + (states.items()|list) %}
-    <a class="monitor-stat {{ state or 'all' }}" href="{{ url_for('monitor_page', category=category, state=state or none) }}"{% if state == selected %} aria-current="true"{% endif %}>
+    <a class="monitor-stat {{ 'is-alert' if state == 'alert' else state or 'all' }}" href="{{ url_for('monitor_page', category=category, state=state or none) }}"{% if state == selected %} aria-current="true"{% endif %}>
       <span>{{ label }}</span><strong>{{ counts[state] if state else total }}</strong>
     </a>
     {% endfor %}

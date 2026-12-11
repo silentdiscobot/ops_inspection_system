@@ -7,7 +7,7 @@
   <link rel="icon" type="image/png" href="/static/images/logo.png?v=1">
   <title>{% block title %}灵兔洞察系统{% endblock %}</title>
   <link href="/static/lib/bootstrap.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=108">
+  <link rel="stylesheet" href="/static/styles.css?v=124">
 </head>
 <body class="{% if request.path.startswith('/dashboard') %}dashboard-body{% endif %}">
   <nav class="sidebar" id="sidebar">
@@ -61,9 +61,11 @@
           <span class="menu-arrow" aria-hidden="true"></span>
         </a>
         <div class="menu-dropdown-content">
-          <a href="/monitor/servers" class="menu-item sub-menu-item{% if request.path.startswith('/monitor/servers') %} active{% endif %}"><span class="menu-text">服务器监控</span></a>
+          {% set rules_active = request.endpoint in ('monitor_rules_page', 'monitor_rule_config') %}
+          <a href="/monitor/servers" class="menu-item sub-menu-item{% if request.path.startswith('/monitor/servers') and not rules_active %} active{% endif %}"><span class="menu-text">服务器监控</span></a>
           <a href="/monitor/services" class="menu-item sub-menu-item{% if request.path.startswith('/monitor/services') %} active{% endif %}"><span class="menu-text">服务监控</span></a>
-          <a href="{{ url_for('monitor_notifications') }}" class="menu-item sub-menu-item{% if request.path == '/monitor/notifications' %} active{% endif %}"><span class="menu-text">消息通知配置</span></a>
+          <a href="{{ url_for('monitor_rules_page') }}" class="menu-item sub-menu-item{% if rules_active %} active{% endif %}"><span class="menu-text">阈值规则</span></a>
+          <a href="{{ url_for('monitor_notifications') }}" class="menu-item sub-menu-item{% if request.path == '/monitor/notifications' %} active{% endif %}"><span class="menu-text">监控配置项</span></a>
         </div>
       </div>
       {% endif %}
@@ -172,7 +174,7 @@
   <script src="/static/lib/axios.min.js?v=2"></script>
   <script src="/static/app.js?v=12"></script>
   <script src="/static/app-shell.js?v=12"></script>
-  {% if current_user.role == 'admin' and monitor_available %}<script src="/static/monitor.js?v=8" defer></script>{% endif %}
+  {% if current_user.role == 'admin' and monitor_available %}<script src="/static/monitor.js?v=14" defer></script>{% endif %}
   <script>
     function toggleSidebar() {
       var sidebar = document.getElementById('sidebar');

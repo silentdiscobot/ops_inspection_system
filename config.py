@@ -190,6 +190,7 @@ def _env_path(name, default):
 
 
 AI_ENABLED = _env_flag("OPS_AI_ENABLED", True)
+MONITOR_AI_AUTO_REPAIR = _env_flag("OPS_MONITOR_AI_AUTO_REPAIR", False)
 AI_ROLES = [
     role.strip()
     for role in os.environ.get("OPS_AI_ROLES", "admin,operator").split(",")

@@ -1,101 +1,94 @@
 {% extends "base.html" %}
+{% block title %}监控配置项 · 灵兔洞察系统{% endblock %}
 {% block content %}
-<div class="page-header">
-  <h1 class="page-title">消息通知配置</h1>
-  <p class="page-subtitle">开启告警通知的检查会向所有启用的渠道发送消息。</p>
+<div class="page-header monitor-page-header">
+  <h1 class="page-title">监控配置项</h1>
 </div>
 <div class="monitor-layout">
-  <section class="card">
-    <div class="card-header"><h2 class="card-title">告警重复提醒频率</h2></div>
-    <form class="card-body" method="post" action="{{ url_for('api_monitor_notifications') }}" data-monitor-form>
-      <input type="hidden" name="action" value="save_reminders">
-      <p class="monitor-muted">故障持续未恢复时按级别重复提醒。填 0 表示不重复提醒，首次告警和恢复通知照常发送。</p>
-      <div class="monitor-fields">
-        {% for severity, label in levels.items() %}
-        <label>{{ label }}间隔（分钟）
-          <input class="form-control" name="{{ severity }}" type="number" min="0" step="1"
-                 value="{{ reminder_intervals[severity] }}" data-recommended="{{ recommended_intervals[severity] }}" required>
-        </label>
-        {% endfor %}
-      </div>
-      <p data-monitor-error role="alert" class="monitor-error"></p>
-      <div class="monitor-actions monitor-section">
-        <button type="submit" class="btn btn-primary">保存提醒频率</button>
-        <button type="button" class="btn btn-outline" data-monitor-recommended>应用推荐频率</button>
-      </div>
-    </form>
-  </section>
-  <section class="card">
-    <div class="card-header"><h2 class="card-title">通知渠道</h2>
-      {% if edit %}<a class="btn btn-outline btn-sm" href="{{ url_for('monitor_notifications') }}">新增渠道</a>{% endif %}
-    </div>
-    <div class="card-body table-responsive">
-      <table class="table align-middle">
-        <thead><tr><th>渠道名称</th><th>类型</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody>
-          {% for channel in channels %}
-          <tr>
-            <td>{{ channel.name }}</td><td>{{ types[channel.kind] }}</td>
-            <td><span class="monitor-state {{ 'healthy' if channel.enabled else 'paused' }}">{{ '启用' if channel.enabled else '停用' }}</span></td>
-            <td><div class="monitor-actions">
-              <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_notifications', edit=channel.id) }}">编辑</a>
-              <form method="post" action="{{ url_for('api_monitor_notifications') }}" data-monitor-form data-confirm="删除「{{ channel.name }}」通知渠道？">
-                <input type="hidden" name="action" value="delete">
-                <input type="hidden" name="channel_id" value="{{ channel.id }}">
-                <button class="btn btn-outline btn-sm monitor-delete-rule" type="submit">删除</button>
-              </form>
-            </div></td>
-          </tr>
-          {% endfor %}
-          {% for name, destination in deployment.items() %}
-          <tr><td>{{ name }}</td><td>{{ types[destination[1]] }}</td><td>启用</td><td>部署配置</td></tr>
-          {% endfor %}
-          {% if not channels and not deployment %}
-          <tr><td colspan="4" class="monitor-muted">暂无通知渠道。</td></tr>
-          {% endif %}
-        </tbody>
-      </table>
-    </div>
-  </section>
-  <section class="card">
-    <div class="card-header"><h2 class="card-title">{{ '编辑渠道' if edit else '新增渠道' }}</h2></div>
-    <form class="card-body" method="post" action="{{ url_for('api_monitor_notifications') }}" data-monitor-form>
-      {% if edit %}<input type="hidden" name="channel_id" value="{{ edit.id }}">{% endif %}
-      <div class="monitor-fields">
-        <label>渠道名称 <input class="form-control" name="name" maxlength="80" required value="{{ edit.name if edit else '' }}"></label>
-        <label>渠道类型 <select class="form-select" name="kind" id="monitorChannelType">
-          {% for code, label in types.items() %}<option value="{{ code }}"{% if edit and edit.kind == code %} selected{% endif %}>{{ label }}</option>{% endfor %}
-        </select></label>
-      </div>
-      <fieldset class="monitor-form-section" data-channel-kind="wecom feishu dingtalk generic"{% if edit and edit.kind == 'email' %} hidden{% endif %}>
-        <legend>Webhook 设置</legend>
-        <label>Webhook 地址
-          <input class="form-control" name="webhook_url" type="password" maxlength="2048" autocomplete="new-password" placeholder="{{ '留空保留原地址' if edit else 'https://...' }}">
-        </label>
-      </fieldset>
-      <fieldset class="monitor-form-section" data-channel-kind="email"{% if not edit or edit.kind != 'email' %} hidden{% endif %}>
-        <legend>SMTP 设置</legend>
-        <div class="monitor-fields">
-          <label>SMTP 主机 <input class="form-control" name="smtp_host" maxlength="253" data-monitor-required value="{{ edit.host|default('') }}"></label>
-          <label>加密方式 <select class="form-select" name="smtp_security">
-            {% for code, label in smtp_security.items() %}<option value="{{ code }}"{% if edit and edit.security == code %} selected{% endif %}>{{ label }}</option>{% endfor %}
-          </select></label>
-          <label>端口 <input class="form-control" type="number" name="smtp_port" min="1" max="65535" value="{{ edit.port|default('') }}" placeholder="STARTTLS 587／SSL/TLS 465"></label>
-          <label>发件邮箱 <input class="form-control" type="email" name="email_from" data-monitor-required value="{{ edit.sender|default('') }}"></label>
-          <label>收件邮箱 <input class="form-control" name="email_to" data-monitor-required value="{{ edit.recipients|default([])|join(', ') }}" placeholder="多个地址用逗号分隔"></label>
-          <label>SMTP 用户名 <input class="form-control" name="smtp_username" autocomplete="off" value="{{ edit.username|default('') }}"></label>
-          <label>密码或授权码 <input class="form-control" type="password" name="smtp_password" autocomplete="new-password" placeholder="{{ '留空保留原授权码' if edit else '' }}"></label>
+  <section class="card" aria-labelledby="monitor-response-title">
+    <div class="card-header"><h2 class="card-title" id="monitor-response-title">故障处置与提醒</h2></div>
+    <div class="card-body">
+      <section aria-labelledby="monitor-auto-title">
+        <div class="monitor-settings-row">
+          <div>
+            <h3 class="monitor-settings-subtitle" id="monitor-auto-title">AI 自动修复</h3>
+            <p class="monitor-muted" id="monitor-auto-description">开启后可自动重启符合授权和复检条件的服务。关闭后仍可执行只读查询和 AI 分析。</p>
+          </div>
+          <div class="monitor-settings-switch-control">
+            <label class="monitor-settings-switch">
+              <span>启用自动修复</span>
+              <input type="checkbox" role="switch" name="ai_auto_repair" value="1"{% if auto_repair_enabled %} checked{% endif %}
+                     aria-label="启用 AI 自动修复" aria-describedby="monitor-auto-description monitor-auto-feedback"
+                     data-monitor-auto-repair="{{ url_for('api_monitor_notifications') }}">
+            </label>
+            <p id="monitor-auto-feedback" class="monitor-settings-feedback" role="status"></p>
+          </div>
         </div>
-      </fieldset>
-      <div class="monitor-options">
-        <label><input type="checkbox" name="enabled"{% if not edit or edit.enabled %} checked{% endif %}> 启用渠道</label>
-      </div>
-      <p data-monitor-error role="alert" class="monitor-error"></p>
-      <div class="monitor-actions monitor-section">
-        <button type="submit" class="btn btn-primary">保存渠道</button>
-        {% if edit %}<a class="btn btn-outline" href="{{ url_for('monitor_notifications') }}">取消</a>{% endif %}
-      </div>
-    </form>
+      </section>
+      <form class="monitor-settings-reminders" method="post" action="{{ url_for('api_monitor_notifications') }}"
+            aria-labelledby="monitor-reminder-title" data-monitor-form>
+        <h3 class="monitor-settings-subtitle" id="monitor-reminder-title">告警重复提醒</h3>
+        <p class="monitor-muted">按级别设置提醒间隔（分钟）。填 0 时仅发送首次告警和恢复通知。</p>
+        <input type="hidden" name="action" value="save_reminders">
+        <div class="monitor-fields monitor-settings-intervals">
+          {% for severity, label in levels.items() %}
+          <label>{{ label }}
+            <input class="form-control" name="{{ severity }}" type="number" min="0" step="1"
+                   value="{{ reminder_intervals[severity] }}" data-recommended="{{ recommended_intervals[severity] }}"
+                   aria-label="{{ label }}提醒间隔（分钟）" required>
+          </label>
+          {% endfor %}
+        </div>
+        <p data-monitor-error role="alert" class="monitor-error"></p>
+        <div class="monitor-actions monitor-section">
+          <button type="submit" class="btn btn-primary">保存提醒频率</button>
+          <button type="button" class="btn btn-outline" data-monitor-recommended>应用推荐频率</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card" id="notification-channels" aria-labelledby="monitor-channel-title">
+    <header class="card-header monitor-settings-row">
+      <h2 class="card-title" id="monitor-channel-title">通知渠道</h2>
+      <a class="btn btn-primary" href="{{ url_for('monitor_notifications', new=1) }}">新增渠道</a>
+    </header>
+    <div class="card-body">
+      <p class="monitor-muted">启用告警通知的检查会向所有启用的渠道发送消息。</p>
+      {% if channels or deployment %}
+      <ul class="monitor-settings-channel-list">
+        {% for channel in channels %}
+        <li class="monitor-settings-channel">
+          <div class="monitor-settings-channel-name">
+            <strong>{{ channel.name }}</strong>
+            <small>{{ types[channel.kind] }}</small>
+          </div>
+          <span class="monitor-state {{ 'healthy' if channel.enabled else 'paused' }}">{{ '启用' if channel.enabled else '停用' }}</span>
+          <div class="monitor-actions">
+            <a class="btn btn-outline btn-sm" href="{{ url_for('monitor_notifications', edit=channel.id) }}"
+               aria-label="编辑{{ channel.name }}">编辑</a>
+            <form method="post" action="{{ url_for('api_monitor_notifications') }}" data-monitor-form data-confirm="删除「{{ channel.name }}」通知渠道？">
+              <input type="hidden" name="action" value="delete">
+              <input type="hidden" name="channel_id" value="{{ channel.id }}">
+              <button class="btn btn-outline btn-sm monitor-delete-rule" type="submit" aria-label="删除{{ channel.name }}">删除</button>
+            </form>
+          </div>
+        </li>
+        {% endfor %}
+        {% for name, destination in deployment.items() %}
+        <li class="monitor-settings-channel">
+          <div class="monitor-settings-channel-name">
+            <strong>{{ name }}</strong>
+            <small>{{ types[destination[1]] }} · 部署配置</small>
+          </div>
+          <span class="monitor-state healthy">启用</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="monitor-muted mb-0">暂无通知渠道。</p>
+      {% endif %}
+    </div>
   </section>
 </div>
 {% endblock %}

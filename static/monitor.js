@@ -73,7 +73,39 @@
     }
   }
 
+  async function saveMonitorSettings(url, body) {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content},
+      body,
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '操作失败，请刷新后重试');
+    return data;
+  }
+
+  async function saveAutoRepair(toggle) {
+    const feedback = document.getElementById('monitor-auto-feedback');
+    const enabled = toggle.checked;
+    toggle.disabled = true;
+    feedback.classList.remove('monitor-error');
+    feedback.textContent = '正在保存…';
+    try {
+      const values = new URLSearchParams({action: 'save_ai_auto_repair', ai_auto_repair: enabled ? '1' : '0'});
+      await saveMonitorSettings(toggle.dataset.monitorAutoRepair, values);
+      toggle.defaultChecked = enabled;
+      feedback.textContent = enabled ? '已开启' : '已关闭';
+    } catch {
+      toggle.checked = toggle.defaultChecked;
+      feedback.classList.add('monitor-error');
+      feedback.textContent = '保存失败，请重试。';
+    } finally {
+      toggle.disabled = false;
+    }
+  }
+
   document.addEventListener('change', event => {
+    if (event.target.matches('[data-monitor-auto-repair]')) saveAutoRepair(event.target);
     if (['monitorProtocol', 'monitorConnectivity', 'monitorChannelType'].includes(event.target.id)) updateConfigFields();
     if (event.target.id === 'monitorRuleLevel') updateRuleAssets();
   });
@@ -100,13 +132,7 @@
     if (button) button.disabled = true;
     try {
       // A form control named "action" can shadow form.action.
-      const response = await fetch(form.getAttribute('action'), {
-        method: 'POST',
-        headers: {'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content},
-        body: new FormData(form),
-      });
-      const data = await response.json();
-      if (!response.ok || !data.ok) throw new Error(data.message || '操作失败，请刷新后重试');
+      const data = await saveMonitorSettings(form.getAttribute('action'), new FormData(form));
       location.assign(data.redirect);
     } catch (failure) {
       const message = failure instanceof SyntaxError ? '操作失败，请刷新后重试' : failure.message;
