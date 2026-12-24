@@ -578,11 +578,15 @@ def migrate_monitor_rule_levels(conn):
 
 
 def init_db():
+    from database_inspection import SCHEMA as DATABASE_INSPECTION_SCHEMA
+
     conn = get_conn()
     cur = conn.cursor()
     cur.executescript(SCHEMA_SQL)
     cur.executescript(MONITOR_SCHEMA_SQL)
+    cur.executescript(DATABASE_INSPECTION_SCHEMA)
     for table, definitions in {
+        "inspection_tasks": {"database_checks": "TEXT NOT NULL DEFAULT '{}'"},
         "monitor_rules": {
             "connectivity": "TEXT NOT NULL DEFAULT ''",
             "connectivity_port": "INTEGER NOT NULL DEFAULT 0",
@@ -1548,7 +1552,7 @@ def add_inspection_task(name: str, project_name: str, inspector: str, report_for
                         resource_group_id=None, check_cpu=True, check_mem=True, check_disk=True,
                         enable_proxy=False, proxy_rules=None, enable_schedule=False, schedule_time=None,
                         cpu_threshold=CPU_THRESHOLD, mem_threshold=MEM_THRESHOLD,
-                        disk_threshold=DISK_THRESHOLD):
+                        disk_threshold=DISK_THRESHOLD, database_checks=None):
     """添加巡检任务"""
     conn = get_conn()
     cur = conn.cursor()
@@ -1559,12 +1563,12 @@ def add_inspection_task(name: str, project_name: str, inspector: str, report_for
         INSERT INTO inspection_tasks(name, project_name, inspector, report_format, 
                                     resource_group_id, check_cpu, check_mem, check_disk,
                                     enable_proxy, proxy_rules, enable_schedule, schedule_time, created_at,
-                                    cpu_threshold, mem_threshold, disk_threshold)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    cpu_threshold, mem_threshold, disk_threshold, database_checks)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (name, project_name, inspector, report_format, 
           resource_group_id, 1 if check_cpu else 0, 1 if check_mem else 0, 1 if check_disk else 0,
           1 if enable_proxy else 0, proxy_rules_json, 1 if enable_schedule else 0, schedule_time, created_at,
-          float(cpu_threshold), float(mem_threshold), float(disk_threshold)))
+          float(cpu_threshold), float(mem_threshold), float(disk_threshold), json.dumps(database_checks or {})))
     
     conn.commit()
     conn.close()
@@ -1599,6 +1603,7 @@ def list_inspection_tasks():
             "check_disk": bool(row["check_disk"]),
             "enable_proxy": bool(row["enable_proxy"]),
             "proxy_rules": json.loads(row["proxy_rules"]) if row["proxy_rules"] else [],
+            "database_checks": json.loads(row.get("database_checks") or "{}"),
             "enable_schedule": bool(row.get("enable_schedule")),
             "schedule_time": row.get("schedule_time"),
             "last_run": row.get("last_run"),
@@ -1632,6 +1637,7 @@ def get_inspection_task(task_id: int):
             "check_disk": bool(row["check_disk"]),
             "enable_proxy": bool(row["enable_proxy"]),
             "proxy_rules": json.loads(row["proxy_rules"]) if row["proxy_rules"] else [],
+            "database_checks": json.loads(row.get("database_checks") or "{}"),
             "enable_schedule": bool(row.get("enable_schedule")),
             "schedule_time": row.get("schedule_time"),
             "last_run": row.get("last_run"),
@@ -1646,7 +1652,7 @@ def update_inspection_task(task_id: int, name: str, project_name: str, inspector
                           resource_group_id=None, check_cpu=True, check_mem=True, check_disk=True,
                           enable_proxy=False, proxy_rules=None, enable_schedule=False, schedule_time=None,
                           cpu_threshold=CPU_THRESHOLD, mem_threshold=MEM_THRESHOLD,
-                          disk_threshold=DISK_THRESHOLD):
+                          disk_threshold=DISK_THRESHOLD, database_checks=None):
     """更新巡检任务"""
     conn = get_conn()
     cur = conn.cursor()
@@ -1656,12 +1662,14 @@ def update_inspection_task(task_id: int, name: str, project_name: str, inspector
         UPDATE inspection_tasks SET name=?, project_name=?, inspector=?, report_format=?,
                                    resource_group_id=?, check_cpu=?, check_mem=?, check_disk=?,
                                    enable_proxy=?, proxy_rules=?, enable_schedule=?, schedule_time=?,
-                                   cpu_threshold=?, mem_threshold=?, disk_threshold=?
+                                   cpu_threshold=?, mem_threshold=?, disk_threshold=?,
+                                   database_checks=COALESCE(?,database_checks)
         WHERE id=?
     """, (name, project_name, inspector, report_format,
           resource_group_id, 1 if check_cpu else 0, 1 if check_mem else 0, 1 if check_disk else 0,
           1 if enable_proxy else 0, proxy_rules_json, 1 if enable_schedule else 0, schedule_time,
-          float(cpu_threshold), float(mem_threshold), float(disk_threshold), task_id))
+          float(cpu_threshold), float(mem_threshold), float(disk_threshold),
+          json.dumps(database_checks) if database_checks is not None else None, task_id))
     
     conn.commit()
     conn.close()
@@ -1991,7 +1999,9 @@ def list_inspection_runs(limit: int = 50):
     cur = conn.cursor()
     cur.execute("""
         SELECT id, run_id, task_id, task_name, source, status, progress, message,
-               report_path, error, attempts, max_attempts, created_at, started_at, finished_at
+               report_path, error, attempts, max_attempts, created_at, started_at, finished_at,
+               EXISTS (SELECT 1 FROM inspection_database_results AS db
+                       WHERE db.run_id=inspection_runs.run_id) AS has_database_results
         FROM inspection_runs ORDER BY id DESC LIMIT ?
     """, (max(1, min(int(limit), 200)),))
     rows = cur.fetchall()

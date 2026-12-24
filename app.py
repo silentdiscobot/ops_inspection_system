@@ -11,6 +11,11 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from config import HOST, PORT, DEBUG, SECRET_KEY, CPU_THRESHOLD, MEM_THRESHOLD, DISK_THRESHOLD, load_aes_key, DEFAULT_ADMIN_PASSWORD, REPORT_DIR, security_config_warnings, QUEUE_WORKERS, QUEUE_RETRY_DELAY, SERVICE_REVEAL_ROLES
 from models import init_db, list_groups, add_group, delete_group, list_servers, add_server, get_server, update_server, delete_server, get_server_hardware, list_server_hardware_snapshots, save_server_hardware, mark_server_hardware_check, delete_server_hardware, add_inspection_task, list_inspection_tasks, get_inspection_task, update_inspection_task, delete_inspection_task, toggle_task_schedule, update_task_last_run, migrate_inspection_tasks_schema, add_user, get_user, list_users, delete_user, update_user, create_inspection_run, claim_next_inspection_run, recover_interrupted_inspection_runs, update_inspection_run_progress, finish_inspection_run, retry_or_fail_inspection_run, get_inspection_run, list_inspection_runs, clear_inspection_results, add_inspection_result, list_service_systems, add_service_system, delete_service_system, list_service_environments, add_service_environment, delete_service_environment, list_services, get_service, add_service, update_service, delete_service, get_service_accounts, count_services_by_server, record_audit, list_audit_logs, list_operation_audits, list_conversation_audits, get_disk_baselines, save_disk_snapshot, prune_disk_snapshots, list_ai_providers, get_ai_provider, get_ai_provider_by_name, add_ai_provider, update_ai_provider, set_default_ai_provider, update_ai_provider_test, delete_ai_provider, list_ai_conversations, get_ai_conversation, add_ai_conversation, rename_ai_conversation, delete_ai_conversation, list_ai_messages, list_ai_actions, ai_usage_summary, ai_usage_today, list_ai_insights, get_ai_insight
 from crypto_utils import aes_gcm_encrypt, aes_gcm_decrypt
+from contextlib import closing
+from pathlib import PurePosixPath
+import paramiko
+from database_inspection import inspect_storage, mysql_tls_context, result as database_result, run_probe
+from models import get_conn
 from inspection import inspect_server, parse_private_key, test_proxy, create_ssh_client, connect_ssh, run_cmd
 from disk_audit import compare_disk, split_findings
 from report_excel import generate_excel_report
@@ -309,6 +314,12 @@ SERVICE_STATUS_CLASSES = {
 def inject_service_helpers():
     """向模板注入服务信息表页面使用的展示助手"""
     return {'service_status_class': lambda status: SERVICE_STATUS_CLASSES.get(status, 'status-unknown')}
+
+
+def audit_request(action, target_type, *, result="ok", target_id=None, target_name="", detail=""):
+    record_audit(session.get("username") or "", action, result=result, target_type=target_type,
+                 target_id=target_id, target_name=target_name, detail=detail,
+                 client_ip=request.remote_addr or "")
 
 
 @app.before_request
@@ -662,7 +673,8 @@ def api_home_tasks():
 @role_required(['admin', 'operator'])
 def inspect_page():
     groups = list_groups()
-    return render_template("inspect.html", groups=groups, cpu=CPU_THRESHOLD, mem=MEM_THRESHOLD, disk=DISK_THRESHOLD)
+    return render_template("inspect.html", groups=groups, cpu=CPU_THRESHOLD, mem=MEM_THRESHOLD, disk=DISK_THRESHOLD,
+                           databases=database_instances(), servers=list_servers())
 
 @app.route("/server_inspect")
 @no_cache
@@ -676,8 +688,216 @@ def server_inspect_page():
         run['report_filename'] = os.path.basename(run['report_path']) if run.get('report_path') else None
     return render_template(
         "server_inspect.html", tasks=tasks, groups=groups, runs=runs,
-        cpu=CPU_THRESHOLD, mem=MEM_THRESHOLD, disk=DISK_THRESHOLD,
+        cpu=CPU_THRESHOLD, mem=MEM_THRESHOLD, disk=DISK_THRESHOLD, databases=database_instances(), servers=list_servers(),
     )
+
+
+def database_instances(include_disabled=False):
+    where = "" if include_disabled else "WHERE enabled=1"
+    with closing(get_conn()) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(f"SELECT id,name,engine,host,port,username,config,enabled FROM database_instances {where} ORDER BY name,id")
+        return [dict(row, config=json.loads(row["config"])) for row in rows]
+
+
+@app.route("/database_instances")
+@no_cache
+@login_required
+@role_required(['admin', 'operator'])
+def database_instances_page():
+    return redirect(url_for("inspect_page"))
+
+
+@app.get("/api/database_instances")
+@no_cache
+@login_required
+@role_required(['admin'])
+def api_list_database_instances():
+    return jsonify(instances=database_instances(include_disabled=True))
+
+
+@app.post("/api/database_instances")
+@no_cache
+@login_required
+@role_required(['admin'])
+def api_save_database_instance():
+    data = request.json or {}
+    try:
+        instance_id = int(data.get("id") or 0)
+        engine = data["engine"]
+        name, host, username = (str(data.get(field) or "").strip() for field in ("name", "host", "username"))
+        port = int(data.get("port") or (3306 if engine == "mysql" else 5236))
+        if (engine not in {"mysql", "dm"} or not name or len(name) > 100 or not host or not 1 <= port <= 65535
+                or any(ord(char) < 32 for char in name)):
+            raise ValueError("请填写数据库名称、类型、地址及有效端口")
+        backup_server_id = int(data.get("backup_server_id") or 0)
+        folder = str(data.get("backup_dir") or "").strip()
+        if backup_server_id and (not get_server(backup_server_id) or not folder.startswith("/")
+                                 or ".." in PurePosixPath(folder).parts):
+            raise ValueError("备份检查需要有效的服务器及绝对目录")
+        manifest = str(data.get("manifest") or "").strip()
+        if manifest in {".", ".."} or (manifest and PurePosixPath(manifest).name != manifest):
+            raise ValueError("清单需填写备份目录下的文件名")
+        warning = float(data.get("warning", 80))
+        critical = float(data.get("critical", 90))
+        max_age = float(data.get("max_age", 26))
+        if not 0 < warning < critical <= 100 or not 0 < max_age <= 8760:
+            raise ValueError("请检查连接阈值和备份时限")
+        tls_enabled = engine == "mysql" and data.get("mysql_tls") is True
+        tls_ca = str(data.get("mysql_tls_ca") or "").strip() if tls_enabled else ""
+        tls_ca_only = tls_enabled and data.get("mysql_tls_ca_only") is True
+        if tls_ca or tls_ca_only:
+            mysql_tls_context(tls_ca, tls_ca_only)
+        config = dict(backup_server_id=backup_server_id, backup_dir=folder, manifest=manifest,
+                      backup_identity=str(data.get("backup_identity") or "").strip(),
+                      pattern=str(data.get("pattern") or "").strip(),
+                      warning=warning, critical=critical, max_age=max_age,
+                      mysql_tls=tls_enabled, mysql_tls_ca=tls_ca, mysql_tls_ca_only=tls_ca_only,
+                      replica=data.get("replica") is True)
+        if backup_server_id and ((manifest and not config["backup_identity"]) or
+                                 (not manifest and not config["pattern"])):
+            raise ValueError("请填写清单实例标识或备份文件匹配规则")
+        password = data.get("password") or ""
+        if not isinstance(password, str):
+            raise ValueError("密码格式无效")
+        encrypted = aes_gcm_encrypt(load_aes_key(), password) if password else ""
+        values = (name, engine, host, port, username, json.dumps(config), int(data.get("enabled") is True))
+        with closing(get_conn()) as conn, conn:
+            if instance_id:
+                updated = conn.execute("""
+                    UPDATE database_instances SET name=?,engine=?,host=?,port=?,username=?,config=?,enabled=?,
+                           enc_password=COALESCE(NULLIF(?,''),enc_password) WHERE id=?
+                """, (*values, encrypted, instance_id))
+                if not updated.rowcount:
+                    return jsonify(ok=False, msg="实例不存在"), 404
+            else:
+                instance_id = conn.execute("""
+                    INSERT INTO database_instances(name,engine,host,port,username,config,enabled,enc_password)
+                    VALUES(?,?,?,?,?,?,?,?)
+                """, (*values, encrypted)).lastrowid
+    except sqlite3.IntegrityError:
+        return jsonify(ok=False, msg="该数据库类型和地址端口已登记"), 409
+    except (TypeError, ValueError, KeyError) as exc:
+        return jsonify(ok=False, msg="数据库配置无效" if not isinstance(exc, ValueError) else str(exc)), 400
+    audit_request("inspection.database.save", "database_instance", target_id=instance_id)
+    return jsonify(ok=True, id=instance_id, instances=database_instances(include_disabled=True))
+
+
+@app.post("/api/database_instances/<int:instance_id>/<action>")
+@no_cache
+@login_required
+@role_required(['admin'])
+def api_database_instance_action(instance_id, action):
+    if action not in {"test", "enable", "disable"}:
+        return jsonify(ok=False, msg="未知操作"), 404
+    with closing(get_conn()) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM database_instances WHERE id=?", (instance_id,)).fetchone()
+        if not row:
+            return jsonify(ok=False, msg="实例不存在"), 404
+        if action != "test":
+            with conn:
+                conn.execute("UPDATE database_instances SET enabled=? WHERE id=?", (int(action == "enable"), instance_id))
+            audit_request(f"inspection.database.{action}", "database_instance", target_id=instance_id)
+            return jsonify(ok=True, instances=database_instances(include_disabled=True))
+    instance = dict(row)
+    encrypted = instance.pop("enc_password")
+    instance["config"] = json.loads(instance["config"])
+    if not instance["username"]:
+        return jsonify(ok=False, msg="请先保存巡检账号"), 400
+    try:
+        password = aes_gcm_decrypt(load_aes_key(), encrypted) if encrypted else ""
+    except Exception:
+        return jsonify(ok=False, msg="无法读取巡检凭据"), 400
+    check = run_probe(instance, password, True, False, connection_only=True)[0]
+    ok = check["state"] == "正常"
+    audit_request("inspection.database.test", "database_instance", result="ok" if ok else "failed",
+                  target_id=instance_id)
+    return jsonify(ok=ok, msg=check["detail"])
+
+
+@app.get("/database_inspection/<run_id>")
+@no_cache
+@login_required
+@role_required(['admin', 'operator'])
+def database_inspection_detail(run_id):
+    with closing(get_conn()) as conn:
+        rows = conn.execute("SELECT result FROM inspection_database_results WHERE run_id=? ORDER BY instance_id",
+                            (run_id,)).fetchall()
+    run = get_inspection_run(run_id)
+    if not run:
+        abort(404)
+    return render_template("database_inspection_detail.html", run=run,
+                           report_filename=os.path.basename(run["report_path"]) if run.get("report_path") else None,
+                           results=[json.loads(row[0]) for row in rows])
+
+
+def parse_database_checks(data):
+    checks = data.get("database_checks")
+    if checks is None:
+        return None
+    if not isinstance(checks, dict):
+        raise ValueError("数据库巡检配置无效")
+    health, backup = checks.get("health") is True, checks.get("backup") is True
+    if not (health or backup):
+        return {}
+    ids = checks.get("ids")
+    if not isinstance(ids, list) or not ids or any(type(item) is not int for item in ids):
+        raise ValueError("请选择数据库实例")
+    available = {row["id"] for row in database_instances()}
+    if not set(ids) <= available:
+        raise ValueError("选择的数据库实例不存在或已停用")
+    return {"health": health, "backup": backup, "ids": sorted(set(ids))}
+
+
+def collect_database_result(instance, checks, key):
+    snap = {"id": instance["id"], "name": instance.get("name") or f"实例 #{instance['id']}",
+            "engine": instance.get("engine", ""), "collected_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "checks": []}
+    findings = snap["checks"]
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT enabled,engine,host,port,username,enc_password FROM database_instances WHERE id=?",
+                           (instance["id"],)).fetchone()
+    if not row or not row[0] or not instance.get("config"):
+        findings.append(database_result("数据库实例", "未知", "实例已停用或配置不可用"))
+        return snap
+    config = instance["config"]
+    if checks["health"] or (checks["backup"] and instance["engine"] == "dm"):
+        if tuple(row[1:5]) != tuple(instance[name] for name in ("engine", "host", "port", "username")):
+            findings.append(database_result("数据库采集", "未知", "实例连接配置已变更，请重新提交任务"))
+        elif not instance["username"]:
+            findings.append(database_result("数据库采集", "未知", "未配置巡检账号"))
+        else:
+            try:
+                password = aes_gcm_decrypt(key, row[5]) if row[5] else ""
+                findings.extend(run_probe(instance, password, checks["health"], checks["backup"]))
+            except Exception:
+                findings.append(database_result("数据库采集", "未知", "无法读取巡检凭据"))
+    if checks["backup"]:
+        server = get_server(config["backup_server_id"]) if config["backup_server_id"] else None
+        if not server:
+            findings.append(database_result("备份产物", "未知", "未配置可用的备份存储来源"))
+        else:
+            try:
+                with create_ssh_client() as ssh:
+                    connect_ssh(ssh, server["ip"], server["port"], server["username"], timeout=5,
+                                **decrypt_server_credentials(key, server))
+                    with ssh.get_transport().open_session(timeout=5) as channel:
+                        channel.settimeout(5)
+                        deadline = threading.Timer(12, channel.close)
+                        deadline.daemon = True
+                        deadline.start()
+                        try:
+                            channel.invoke_subsystem("sftp")
+                            with paramiko.SFTPClient(channel) as sftp:
+                                findings.extend(inspect_storage(sftp, instance))
+                        finally:
+                            deadline.cancel()
+            except FileNotFoundError:
+                findings.append(database_result("备份存储", "未知", "备份目录或清单不可见"))
+            except Exception:
+                findings.append(database_result("备份存储", "未知", "连接失败、读取超时或清单格式无效"))
+    return snap
 
 def sanitize_servers_for_client(servers):
     sanitized = []
@@ -2522,6 +2742,7 @@ def api_save_task():
     schedule_time = data.get("schedule_time", "")
     try:
         thresholds = parse_inspection_thresholds(data)
+        database_checks = parse_database_checks(data)
     except ValueError as exc:
         return jsonify({"ok": False, "msg": str(exc)}), 400
     
@@ -2545,6 +2766,7 @@ def api_save_task():
         proxy_rules=proxy_rules,
         enable_schedule=enable_schedule,
         schedule_time=schedule_time,
+        database_checks=database_checks,
         **thresholds,
     )
     
@@ -2588,6 +2810,7 @@ def api_update_task():
     schedule_time = data.get("schedule_time", "")
     try:
         thresholds = parse_inspection_thresholds(data)
+        database_checks = parse_database_checks(data)
     except ValueError as exc:
         return jsonify({"ok": False, "msg": str(exc)}), 400
     
@@ -2618,6 +2841,7 @@ def api_update_task():
         proxy_rules=proxy_rules,
         enable_schedule=enable_schedule,
         schedule_time=schedule_time,
+        database_checks=database_checks,
         **thresholds,
     )
     
@@ -2670,6 +2894,7 @@ def api_run_task():
         disk_threshold=task["disk_threshold"],
         enable_proxy=task["enable_proxy"],
         proxy_rules=task["proxy_rules"],
+        database_checks=task.get("database_checks"),
         task_id=task_id,
         source='saved'
     )
@@ -2712,6 +2937,7 @@ def api_start_inspection():
     check_disk = data.get("check_disk", True)
     try:
         thresholds = parse_inspection_thresholds(data)
+        database_checks = parse_database_checks(data)
     except ValueError as exc:
         return jsonify({"ok": False, "msg": str(exc)}), 400
     
@@ -2734,6 +2960,7 @@ def api_start_inspection():
         **thresholds,
         enable_proxy=enable_proxy,
         proxy_rules=proxy_rules,
+        database_checks=database_checks,
         source='manual'
     )
     if not inserted:
@@ -2750,7 +2977,7 @@ def enqueue_inspection(task_name, project_name, inspector, report_format='excel'
                        check_disk=True, cpu_threshold=CPU_THRESHOLD,
                        mem_threshold=MEM_THRESHOLD, disk_threshold=DISK_THRESHOLD,
                        enable_proxy=False, proxy_rules=None,
-                       task_id=None, source='manual', dedupe_key=None):
+                       task_id=None, source='manual', dedupe_key=None, audit_actor=None, database_checks=None):
     run_id = f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{secrets.token_hex(3)}"
     payload = {
         'project_name': project_name,
@@ -2768,6 +2995,12 @@ def enqueue_inspection(task_name, project_name, inspector, report_format='excel'
         'task_id': task_id,
         'task_name': task_name
     }
+    if database_checks:
+        available = {row["id"]: row for row in database_instances()}
+        payload["database_checks"] = {
+            "health": database_checks["health"], "backup": database_checks["backup"],
+            "instances": [available.get(item, {"id": item}) for item in database_checks["ids"]],
+        }
     inserted = create_inspection_run(
         run_id, task_name, source, payload, task_id=task_id,
         dedupe_key=dedupe_key, max_attempts=2
@@ -2891,12 +3124,13 @@ def run_inspection(run_id: str, project_name: str, inspector: str, report_format
                    resource_group_id=None, check_cpu=True, check_mem=True, check_disk=True,
                    cpu_threshold=CPU_THRESHOLD, mem_threshold=MEM_THRESHOLD,
                    disk_threshold=DISK_THRESHOLD,
-                   enable_proxy=False, proxy_rules=None, task_id=None, task_name=None):
+                   enable_proxy=False, proxy_rules=None, task_id=None, task_name=None, database_checks=None):
     key = load_aes_key()
     proxy_rules = proxy_rules or []
     
     # 资源巡检使用的环境项
-    resource_servers = get_servers_by_group_param(resource_group_id)
+    resource_servers = (get_servers_by_group_param(resource_group_id)
+                        if not database_checks or check_cpu or check_mem or check_disk else [])
     resource_total = len(resource_servers)
     rows = []
     proxy_results = []
@@ -2905,7 +3139,8 @@ def run_inspection(run_id: str, project_name: str, inspector: str, report_format
     do_proxy_test = enable_proxy and len(proxy_rules) > 0
     
     # 计算总步骤数（服务器巡检 + 网关代理检测）
-    total_steps = resource_total
+    database_targets = database_checks["instances"] if database_checks else []
+    total_steps = resource_total + len(database_targets)
     if do_proxy_test:
         # 每个规则的服务器数量总和
         for rule in proxy_rules:
@@ -3049,6 +3284,23 @@ def run_inspection(run_id: str, project_name: str, inspector: str, report_format
                     })
                 time.sleep(0.2)
 
+    report_options = {}
+    if database_targets:
+        database_results = []
+        for index, target in enumerate(database_targets, 1):
+            progress = min(99, int(current_step / max(total_steps, 1) * 100))
+            message = f"数据库巡检 {index}/{len(database_targets)}"
+            update_progress(run_id, message, progress)
+            socketio.emit("progress", {"run_id": run_id, "message": message, "percent": progress})
+            database_results.append(collect_database_result(target, database_checks, key))
+            current_step += 1
+        with closing(get_conn()) as conn, conn:
+            conn.execute("DELETE FROM inspection_database_results WHERE run_id=?", (run_id,))
+            conn.executemany("INSERT INTO inspection_database_results(run_id,instance_id,result) VALUES(?,?,?)",
+                             [(run_id, item["id"], json.dumps(item, ensure_ascii=False)) for item in database_results])
+        report_options["database_results"] = database_results
+        report_options["report_run_id"] = run_id
+
     # 根据格式生成报告
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
@@ -3061,6 +3313,7 @@ def run_inspection(run_id: str, project_name: str, inspector: str, report_format
                 check_cpu, check_mem, check_disk, task_name,
                 cpu_threshold=cpu_threshold, mem_threshold=mem_threshold,
                 disk_threshold=disk_threshold,
+                **report_options,
             )
         else:
             report_path = generate_excel_report(
@@ -3068,6 +3321,7 @@ def run_inspection(run_id: str, project_name: str, inspector: str, report_format
                 check_cpu, check_mem, check_disk, task_name,
                 cpu_threshold=cpu_threshold, mem_threshold=mem_threshold,
                 disk_threshold=disk_threshold,
+                **report_options,
             )
         
         msg = f"报告已生成: {os.path.basename(report_path)}"
@@ -4530,6 +4784,7 @@ def dispatch_scheduled_tasks(now=None):
             disk_threshold=task["disk_threshold"],
             enable_proxy=task["enable_proxy"],
             proxy_rules=task["proxy_rules"],
+            database_checks=task.get("database_checks"),
             task_id=task["id"],
             source='scheduled',
             dedupe_key=dedupe_key

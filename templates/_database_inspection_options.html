@@ -1,0 +1,62 @@
+<div class="inspect-section" data-db-picker>
+  <div class="inspect-section-title">
+    <span class="inspect-section-icon" aria-hidden="true">▤</span>
+    数据库巡检
+    <label class="inspect-switch">
+      <input type="checkbox" role="switch" id="{{ db_prefix }}Enabled" data-db-toggle
+             aria-label="启用数据库巡检" aria-controls="{{ db_prefix }}Config">
+      <span class="inspect-switch-slider" aria-hidden="true"></span>
+    </label>
+  </div>
+  <div class="inspect-section-body db-inspection-config" id="{{ db_prefix }}Config" data-db-config hidden>
+    <fieldset class="db-config-group">
+      <legend>检查项目</legend>
+      <div class="db-inspection-options">
+        <label class="db-inspection-option">
+          <input type="checkbox" id="{{ db_prefix }}Health">
+          <span><strong>数据库健康</strong><small>检查连接、会话、锁等待和实例状态</small></span>
+        </label>
+        <label class="db-inspection-option">
+          <input type="checkbox" id="{{ db_prefix }}Backup">
+          <span><strong>备份检查</strong><small>核对备份任务、文件和覆盖时刻</small></span>
+        </label>
+      </div>
+    </fieldset>
+    <div class="db-config-group db-instance-panel">
+      <div class="db-instance-heading">
+        <div class="db-instance-title"><strong>巡检实例</strong>
+          <p data-db-selection-summary aria-live="polite">{{ '请选择本次要巡检的实例' if databases else '暂无启用的数据库实例' }}</p></div>
+        <div class="db-instance-actions">
+          {% if can_access('/api/database_instances') %}
+          <button type="button" class="db-instance-button db-instance-secondary" data-db-manage disabled>管理实例</button>
+          <button type="button" class="db-instance-button db-instance-primary" data-db-edit disabled {% if databases %}hidden{% endif %}>新增实例</button>
+          {% endif %}
+          <button type="button" class="db-instance-button db-instance-primary" data-db-pick disabled {% if not databases %}hidden{% endif %}>选择实例</button>
+        </div>
+      </div>
+      <ul class="db-selected-instances" data-db-selection-list hidden></ul>
+      <p class="db-picker-feedback" role="status" data-db-feedback></p>
+    </div>
+    <select id="{{ db_prefix }}Ids" hidden multiple>
+      {% for db in databases %}<option value="{{ db.id }}">{{ db.name }}</option>{% endfor %}
+    </select>
+    <p class="db-error db-config-error" id="{{ db_prefix }}Error" role="alert" hidden></p>
+    <dialog class="db-dialog db-dialog-small db-picker-dialog" aria-labelledby="{{ db_prefix }}PickerTitle">
+      <header class="db-dialog-header"><h2 id="{{ db_prefix }}PickerTitle">选择数据库实例</h2><button type="button" class="db-close" aria-label="关闭" data-db-dismiss>×</button></header>
+      <div class="db-dialog-body">
+        <label class="db-field">搜索实例<input type="search" class="form-control" data-db-picker-search placeholder="名称、类型或地址"></label>
+        <div class="db-picker-list">
+          {% for db in databases %}
+          <label class="db-check-option"><input type="checkbox" value="{{ db.id }}"><span><strong>{{ db.name }}</strong><small>{{ 'MySQL' if db.engine == 'mysql' else '达梦 DM8' }} · {{ db.host }}:{{ db.port }}</small></span></label>
+          {% endfor %}
+        </div>
+        <p data-db-picker-empty class="db-picker-empty" hidden>没有符合条件的实例。</p>
+      </div>
+      <footer class="db-dialog-footer">
+        <span class="db-picker-count" data-db-picker-count aria-live="polite"></span>
+        <button type="button" class="db-instance-button db-instance-secondary" data-db-dismiss>取消</button>
+        <button type="button" class="db-instance-button db-instance-primary" data-db-apply>确认选择</button>
+      </footer>
+    </dialog>
+  </div>
+</div>

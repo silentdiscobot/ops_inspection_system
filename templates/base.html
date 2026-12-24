@@ -8,6 +8,7 @@
   <title>{% block title %}灵兔洞察系统{% endblock %}</title>
   <link href="/static/lib/bootstrap.min.css" rel="stylesheet">
   <link rel="stylesheet" href="/static/styles.css?v=124">
+  <link rel="stylesheet" href="/static/database_inspection.css?v=7">
 </head>
 <body class="{% if request.path.startswith('/dashboard') %}dashboard-body{% endif %}">
   <nav class="sidebar" id="sidebar">
@@ -172,8 +173,9 @@
   
   <script src="/static/lib/socket.io.min.js"></script>
   <script src="/static/lib/axios.min.js?v=2"></script>
-  <script src="/static/app.js?v=12"></script>
-  <script src="/static/app-shell.js?v=12"></script>
+  <script src="/static/app.js?v=19"></script>
+  <script src="/static/database_instances.js?v=7"></script>
+  <script src="/static/app-shell.js?v=14"></script>
   {% if current_user.role == 'admin' and monitor_available %}<script src="/static/monitor.js?v=14" defer></script>{% endif %}
   <script>
     function toggleSidebar() {

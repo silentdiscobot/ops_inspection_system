@@ -1,11 +1,54 @@
 # -*- coding: utf-8 -*-
 import re
+from collections import Counter
 from datetime import datetime
 
 from config import CPU_THRESHOLD, DISK_THRESHOLD, MEM_THRESHOLD
+from database_inspection import binlog_status
 
 # 磁盘巡检里这些级别算异常，其余（提示）只进"磁盘变更记录"小节。
 ALERT_SEVERITIES = ("severe", "warn")
+DATABASE_ATTENTION = {"严重", "预警", "待确认", "未验证"}
+
+
+def summarize_database_results(database_results):
+    """Derive report conclusions from collected checks, including historical results."""
+    summaries = []
+    for item in database_results or []:
+        checks = []
+        for check in item.get("checks") or [{"item": "数据库采集", "detail": "本次没有可用的检查结果"}]:
+            state = check.get("state")
+            state = "信息" if state == "已采集" else state
+            if state not in {"正常", "严重", "预警", "信息", "未验证", "不适用"}:
+                state = "待确认"
+            detail = check.get("detail", "")
+            if check["item"].lower() == "binlog":
+                detail = binlog_status(detail) or detail
+            checks.append({**check, "state": state, "detail": detail})
+        counts = Counter(check["state"] for check in checks)
+        issues = counts["严重"] + counts["预警"]
+        pending = counts["待确认"] + counts["未验证"]
+        if not (issues or pending or counts["正常"]):
+            checks.append({"item": "检查结论", "state": "待确认", "detail": "本次仅采集到信息项"})
+            pending = 1
+        if issues:
+            status = "有问题"
+        elif pending:
+            status = "待确认"
+        else:
+            status = "正常"
+        totals = (counts["正常"], issues, pending, counts["信息"])
+        summaries.append({**item, "checks": checks, "status": status, "totals": totals,
+                          "engine_label": {"mysql": "MySQL", "dm": "达梦 DM8"}.get(item.get("engine"), "数据库")})
+    return summaries
+
+
+def database_report_issues(summaries):
+    return [
+        (item["name"], check["state"], f"{check['item']} · {check['detail']}")
+        for item in summaries
+        for check in item["checks"] if check["state"] in DATABASE_ATTENTION
+    ]
 
 
 def build_row_issue_labels(row, check_cpu=True, check_mem=True, check_disk=True,
@@ -25,12 +68,14 @@ def build_row_issue_labels(row, check_cpu=True, check_mem=True, check_disk=True,
     return list(dict.fromkeys(issues))
 
 
-def build_report_filename(task_name: str, extension: str, now=None) -> str:
+def build_report_filename(task_name: str, extension: str, now=None, run_id=None) -> str:
     """Build a filesystem-safe report name from the inspection task name."""
     safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', (task_name or '').strip())
     safe_name = re.sub(r'\s+', '_', safe_name).strip(' ._')[:80] or '巡检报告'
     timestamp = (now or datetime.now()).strftime('%Y%m%d_%H%M%S')
-    return f"{safe_name}_{timestamp}.{extension.lstrip('.').lower()}"
+    suffix = re.sub(r"[^a-zA-Z0-9_-]", "_", run_id)[:48] if run_id else ""
+    stem = f"{safe_name}_{timestamp}_{suffix}" if suffix else f"{safe_name}_{timestamp}"
+    return f"{stem}.{extension.lstrip('.').lower()}"
 
 
 def build_abnormal_lines(rows, check_cpu=True, check_mem=True, check_disk=True,

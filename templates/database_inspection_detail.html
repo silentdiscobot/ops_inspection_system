@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}数据库巡检结果 · 灵兔洞察系统{% endblock %}
+{% block content %}
+<section class="db-page">
+  <header class="db-page-head">
+    <div><h1>数据库巡检结果</h1><p>{{ run.task_name }} · {{ results|length }} 个实例</p></div>
+    <div class="db-actions">
+      <a href="/server_inspect" class="btn btn-outline-secondary">返回巡检任务</a>
+      {% if report_filename %}<a href="/download/{{ report_filename|urlencode }}" class="btn btn-primary">下载巡检报告</a>{% endif %}
+    </div>
+  </header>
+  {% for db in results %}
+  {% set critical = db.checks|selectattr('state', 'equalto', '严重')|list|length %}
+  {% set warning = db.checks|selectattr('state', 'equalto', '预警')|list|length %}
+  {% set unknown = db.checks|selectattr('state', 'in', ['未知', '未验证'])|list|length %}
+  <details class="db-panel" open>
+    <summary class="db-result-summary">
+      <strong>{{ db.name }}</strong><span>{{ 'MySQL' if db.engine == 'mysql' else '达梦 DM8' if db.engine == 'dm' else '数据库' }}</span>
+      <time datetime="{{ db.collected_at }}">{{ db.collected_at|replace('T', ' ') }}</time>
+      {% if critical %}<span class="db-badge db-critical">严重 {{ critical }}</span>{% endif %}
+      {% if warning %}<span class="db-badge db-warn">预警 {{ warning }}</span>{% endif %}
+      {% if unknown %}<span class="db-badge db-neutral">待核实 {{ unknown }}</span>{% endif %}
+      {% if not (critical or warning or unknown) %}<span class="db-badge db-good">本次已采集</span>{% endif %}
+    </summary>
+    <div class="table-responsive">
+      <table class="table db-table">
+        <thead><tr><th>检查项</th><th>结果</th><th>证据</th></tr></thead>
+        <tbody>
+          {% for check in db.checks %}
+          <tr><td>{{ check.item }}</td><td><span class="db-badge {{ {'严重':'db-critical', '预警':'db-warn', '正常':'db-good', '已采集':'db-good'}.get(check.state, 'db-neutral') }}">{{ check.state }}</span></td><td class="db-result-evidence">{{ check.detail }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% else %}<div class="db-panel db-empty">该运行暂无数据库巡检结果。</div>{% endfor %}
+</section>
+{% endblock %}

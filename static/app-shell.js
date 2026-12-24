@@ -17,7 +17,8 @@
   }
   function fetchPage(path) {
     // 这些页面依赖会话内的实时状态（进度、账号解锁、AI 待确认动作），不做本地缓存。
-    if (path === '/' || path === '/servers' || path === '/servers-new' || path === '/server-environments' ||
+    if (path === '/' || path === '/inspect' || path === '/server_inspect' ||
+        path === '/servers' || path === '/servers-new' || path === '/server-environments' ||
         path === '/service-systems' || path.indexOf('/dashboard/') === 0 ||
         path === '/services' || path === '/services-new' || path === '/ai' ||
         path === '/resource-changes' || path === '/resource-change-history' ||

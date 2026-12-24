@@ -1,3 +1,144 @@
+function readDatabaseChecks(prefix) {
+  if (!document.getElementById(prefix + 'Enabled').checked) {
+    return { health: false, backup: false, ids: [] };
+  }
+  const health = document.getElementById(prefix + 'Health').checked;
+  const backup = document.getElementById(prefix + 'Backup').checked;
+  const ids = Array.from(document.getElementById(prefix + 'Ids').selectedOptions, option => Number(option.value));
+  return { health, backup, ids };
+}
+
+function validateDatabaseChecks(prefix, checks) {
+  const toggle = document.getElementById(prefix + 'Enabled');
+  const message = document.getElementById(prefix + 'Error');
+  const error = !toggle.checked ? '' : !checks.health && !checks.backup
+    ? '请至少启用一项数据库检查。'
+    : !checks.ids.length ? '请至少选择一个数据库实例。' : '';
+  message.textContent = error;
+  message.hidden = !error;
+  if (error) message.scrollIntoView({block: 'nearest'});
+  return !error;
+}
+
+function initDatabasePickers() {
+  for (const picker of document.querySelectorAll('[data-db-picker]')) {
+    if (picker.dataset.initialized) continue;
+    picker.dataset.initialized = 'true';
+    const toggle = picker.querySelector('[data-db-toggle]');
+    const config = picker.querySelector('[data-db-config]');
+    const select = config.querySelector('select');
+    const dialog = picker.querySelector('dialog');
+    const search = picker.querySelector('[data-db-picker-search]');
+    const list = picker.querySelector('.db-picker-list');
+    const choices = () => [...list.querySelectorAll('label')];
+    const boxes = () => [...list.querySelectorAll('input')];
+    const summary = picker.querySelector('[data-db-selection-summary]');
+    const selectedList = picker.querySelector('[data-db-selection-list]');
+    const pickButton = picker.querySelector('[data-db-pick]');
+    const addButton = picker.querySelector('[data-db-edit]');
+    const refreshActions = () => {
+      const empty = !select.options.length;
+      pickButton.hidden = empty;
+      pickButton.disabled = empty;
+      if (addButton) addButton.hidden = !empty;
+    };
+    const clearError = () => { picker.querySelector('.db-config-error').hidden = true; };
+    const refreshToggle = () => {
+      config.hidden = !toggle.checked;
+      clearError();
+    };
+    toggle.addEventListener('change', refreshToggle);
+    config.addEventListener('change', clearError);
+    refreshToggle();
+    const refreshSummary = () => {
+      const selected = Array.from(select.selectedOptions);
+      summary.textContent = selected.length ? '已选 ' + selected.length + ' 个实例'
+        : (select.options.length ? '请选择本次要巡检的实例' : '暂无启用的数据库实例');
+      selectedList.hidden = selected.length === 0;
+      pickButton.textContent = selected.length ? '调整实例' : '选择实例';
+      selectedList.replaceChildren(...selected.map(option => {
+        const item = document.createElement('li');
+        const label = document.createElement('span');
+        label.textContent = option.textContent;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', '移除 ' + option.textContent);
+        remove.addEventListener('click', () => {
+          option.selected = false;
+          refreshSummary();
+          clearError();
+          pickButton.focus();
+        });
+        item.append(label, remove);
+        return item;
+      }));
+    };
+    function filter() {
+      const query = search.value.trim().toLowerCase();
+      const labels = choices();
+      for (const choice of labels) choice.hidden = !choice.textContent.toLowerCase().includes(query);
+      picker.querySelector('[data-db-picker-empty]').hidden = labels.some(choice => !choice.hidden);
+    }
+    select.addEventListener('change', refreshSummary);
+    search.addEventListener('input', filter);
+    const count = picker.querySelector('[data-db-picker-count]');
+    const refreshCount = () => { count.textContent = '已选 ' + boxes().filter(box => box.checked).length + ' 个'; };
+    list.addEventListener('change', refreshCount);
+    picker.addEventListener('inspection:instances-updated', ({detail}) => {
+      const selected = new Set(Array.from(select.selectedOptions, option => option.value));
+      if (detail.createdId) selected.add(String(detail.createdId));
+      const enabled = detail.instances.filter(instance => instance.enabled);
+      select.replaceChildren(...enabled.map(instance => new Option(
+        instance.name, String(instance.id), false, selected.has(String(instance.id))
+      )));
+      list.replaceChildren(...enabled.map(instance => {
+        const label = document.createElement('label');
+        label.className = 'db-check-option';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = String(instance.id);
+        const text = document.createElement('span');
+        const title = document.createElement('strong');
+        title.textContent = instance.name;
+        const subtitle = document.createElement('small');
+        subtitle.textContent = (instance.engine === 'mysql' ? 'MySQL' : '达梦 DM8')
+          + ' · ' + instance.host + ':' + instance.port;
+        text.append(title, subtitle);
+        label.append(box, text);
+        return label;
+      }));
+      refreshActions();
+      refreshSummary();
+      clearError();
+      if (detail.message) picker.querySelector('[data-db-feedback]').textContent = detail.message;
+    });
+    pickButton.addEventListener('click', () => {
+      const selected = new Set(Array.from(select.selectedOptions, option => option.value));
+      for (const box of boxes()) box.checked = selected.has(box.value);
+      refreshCount();
+      search.value = '';
+      filter();
+      dialog.showModal();
+      search.focus();
+    });
+    refreshActions();
+    for (const button of picker.querySelectorAll('[data-db-dismiss]')) {
+      button.addEventListener('click', () => dialog.close());
+    }
+    picker.querySelector('[data-db-apply]').addEventListener('click', () => {
+      const selected = new Set(boxes().filter(box => box.checked).map(box => box.value));
+      for (const option of select.options) option.selected = selected.has(option.value);
+      refreshSummary();
+      clearError();
+      dialog.close();
+    });
+  }
+}
+
+document.addEventListener('DOMContentLoaded', initDatabasePickers);
+document.addEventListener('lingtu:page-load', initDatabasePickers);
+
 // 为所有修改请求自动添加 CSRF 令牌。
 (function configureRequestSecurity() {
   var meta = document.querySelector('meta[name="csrf-token"]');
@@ -513,8 +654,10 @@ function initAppPage() {
         return;
       }
       
-      if (!checkCpu && !checkMem && !checkDisk) {
-        alert('请至少选择一个资源巡检项');
+      var databaseChecks = readDatabaseChecks("database");
+      if (!validateDatabaseChecks("database", databaseChecks)) return;
+      if (!checkCpu && !checkMem && !checkDisk && !databaseChecks.health && !databaseChecks.backup && !enableProxy) {
+        alert('请至少选择一个巡检项');
         return;
       }
       
@@ -542,6 +685,7 @@ function initAppPage() {
         cpu_threshold: thresholds.cpu_threshold,
         mem_threshold: thresholds.mem_threshold,
         disk_threshold: thresholds.disk_threshold,
+        database_checks: databaseChecks,
         enable_proxy: enableProxy,
         proxy_rules: proxyRules
       })
@@ -627,6 +771,8 @@ function initAppPage() {
         return;
       }
       
+      const databaseChecks = readDatabaseChecks("database");
+      if (!validateDatabaseChecks("database", databaseChecks)) return;
       axios.post('/api/save_task', {
         task_name: taskName,
         project_name: projectName,
@@ -639,6 +785,7 @@ function initAppPage() {
         cpu_threshold: thresholds.cpu_threshold,
         mem_threshold: thresholds.mem_threshold,
         disk_threshold: thresholds.disk_threshold,
+        database_checks: databaseChecks,
         enable_proxy: enableProxy,
         proxy_rules: proxyRules,
         enable_schedule: enableSchedule,
@@ -822,6 +969,16 @@ function loadTask(taskId) {
       document.getElementById('editCheckCpu').checked = task.check_cpu || false;
       document.getElementById('editCheckMem').checked = task.check_mem || false;
       document.getElementById('editCheckDisk').checked = task.check_disk || false;
+      const databaseChecks = task.database_checks || {};
+      document.getElementById('editDatabaseHealth').checked = Boolean(databaseChecks.health);
+      document.getElementById('editDatabaseBackup').checked = Boolean(databaseChecks.backup);
+      const databaseToggle = document.getElementById('editDatabaseEnabled');
+      databaseToggle.checked = Boolean(databaseChecks.health || databaseChecks.backup);
+      databaseToggle.dispatchEvent(new Event('change'));
+      for (const option of document.getElementById('editDatabaseIds').options) {
+        option.selected = (databaseChecks.ids || []).includes(Number(option.value));
+      }
+      document.getElementById('editDatabaseIds').dispatchEvent(new Event('change'));
       document.getElementById('editCpuThreshold').value = task.cpu_threshold;
       document.getElementById('editMemThreshold').value = task.mem_threshold;
       document.getElementById('editDiskThreshold').value = task.disk_threshold;
@@ -989,6 +1146,8 @@ function initTaskEdit() {
         return;
       }
       
+      const databaseChecks = readDatabaseChecks("editDatabase");
+      if (!validateDatabaseChecks("editDatabase", databaseChecks)) return;
       axios.post('/api/update_task', {
         id: currentEditTaskId,
         task_name: taskName,
@@ -1002,6 +1161,7 @@ function initTaskEdit() {
         cpu_threshold: thresholds.cpu_threshold,
         mem_threshold: thresholds.mem_threshold,
         disk_threshold: thresholds.disk_threshold,
+        database_checks: databaseChecks,
         enable_proxy: enableProxy,
         proxy_rules: proxyRules,
         enable_schedule: enableSchedule,

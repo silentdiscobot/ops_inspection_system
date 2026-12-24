@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import logging
 import os
 from typing import Any, Dict, List, Tuple
 
@@ -12,25 +13,21 @@ from report_utils import (
     build_disk_change_lines,
     build_report_filename,
     build_row_issue_labels,
+    database_report_issues,
+    summarize_database_results,
 )
 
 
+LOG = logging.getLogger(__name__)
+
+
 FONT_NAME = "Microsoft YaHei"
-NAVY = "123B57"
-BLUE = "167DB3"
-BLUE_DARK = "0E628F"
-BLUE_PALE = "EAF6FD"
-BLUE_SOFT = "F5FAFD"
-TEXT = "263B4D"
-MUTED = "708497"
-BORDER_COLOR = "D9E7F0"
-GREEN = "159A73"
-GREEN_PALE = "E8F7F1"
-AMBER = "D98B13"
-AMBER_PALE = "FFF5DE"
-RED = "D94C58"
-RED_PALE = "FDECEF"
-WHITE = "FFFFFF"
+TEXT = "24282D"
+MUTED = "585E65"
+BORDER_COLOR = "DDE0E3"
+HEADER_GRAY = "F1F2F3"
+AMBER = "855613"
+RED = "9D3035"
 
 
 def _fill(color: str) -> PatternFill:
@@ -43,29 +40,30 @@ def _font(size: float = 10, color: str = TEXT, bold: bool = False) -> Font:
 
 def _thin_border(color: str = BORDER_COLOR) -> Border:
     side = Side(style="thin", color=color)
-    return Border(left=side, right=side, top=side, bottom=side)
+    return Border(bottom=side)
 
 
 def _style_range(ws, row: int, start_col: int = 1, end_col: int = 8,
-                 fill: str = WHITE, border: Border = None) -> None:
+                 fill: str = None, border: Border = None) -> None:
     for col in range(start_col, end_col + 1):
         cell = ws.cell(row, col)
-        cell.fill = _fill(fill)
+        if fill:
+            cell.fill = _fill(fill)
         cell.border = border or _thin_border()
 
 
 def _section_band(ws, row: int, title: str, note: str = "") -> None:
-    _style_range(ws, row, fill=BLUE_PALE)
+    _style_range(ws, row, border=Border(bottom=Side(style="thin", color=MUTED)))
     ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
     cell = ws.cell(row, 1)
     cell.value = f"{title}    {note}" if note else title
-    cell.font = _font(11, BLUE_DARK, True)
-    cell.alignment = Alignment(horizontal="left", vertical="center")
-    ws.row_dimensions[row].height = 25
+    cell.font = _font(11, TEXT, True)
+    cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[row].height = 22
 
 
 def _table_header(ws, row: int, labels: List[Tuple[str, int, int]]) -> None:
-    _style_range(ws, row, fill=BLUE_DARK)
+    _style_range(ws, row, fill=HEADER_GRAY)
     for label, start_col, end_col in labels:
         if end_col > start_col:
             ws.merge_cells(
@@ -74,17 +72,19 @@ def _table_header(ws, row: int, labels: List[Tuple[str, int, int]]) -> None:
             )
         cell = ws.cell(row, start_col)
         cell.value = label
-        cell.font = _font(9.5, WHITE, True)
+        cell.font = _font(9.5, TEXT, True)
         cell.alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[row].height = 24
+    ws.row_dimensions[row].height = 21
 
 
-def _status_style(status: str) -> Tuple[str, str]:
-    if status == "正常":
-        return GREEN, GREEN_PALE
-    if status == "连接失败":
-        return RED, RED_PALE
-    return AMBER, AMBER_PALE
+def _status_color(status: str) -> str:
+    if status in {"连接失败", "有问题", "严重", "异常"}:
+        return RED
+    if status in {"告警", "预警", "待确认", "未验证"}:
+        return AMBER
+    if status in {"信息", "不适用"}:
+        return MUTED
+    return TEXT
 
 
 def _split_issue_line(line: str) -> Tuple[str, str]:
@@ -116,9 +116,12 @@ def generate_excel_report(
     cpu_threshold: float = CPU_THRESHOLD,
     mem_threshold: float = MEM_THRESHOLD,
     disk_threshold: float = DISK_THRESHOLD,
+    database_results=None,
+    report_run_id=None,
 ) -> str:
     proxy_results = proxy_results or []
-    report_name = (task_name or project_name or "巡检报告").strip()
+    database_summaries = summarize_database_results(database_results)
+    show_resources = bool(rows) or not database_summaries
 
     status_rows = []
     success_count = warning_count = fail_count = 0
@@ -149,11 +152,12 @@ def generate_excel_report(
     threshold_text = "  ·  ".join(threshold_labels) or "未启用资源巡检"
 
     wb = Workbook()
-    wb.properties.title = report_name
-    wb.properties.creator = inspector or report_name
-    wb.properties.subject = "服务器巡检报告"
+    title = "数据库巡检报告" if database_results and not rows and not proxy_results else "巡检报告" if database_results else "服务器巡检报告"
+    wb.properties.title = title
+    wb.properties.creator = inspector or ""
+    wb.properties.subject = title
     ws = wb.active
-    ws.title = "服务器巡检报告"
+    ws.title = "巡检总览" if database_summaries else "服务器巡检报告"
     ws.sheet_view.showGridLines = False
     ws.sheet_view.zoomScale = 90
     ws.sheet_properties.pageSetUpPr.fitToPage = True
@@ -167,142 +171,125 @@ def generate_excel_report(
 
     # 标题区
     ws.merge_cells("A1:H1")
-    ws["A1"] = "服务器巡检报告"
-    ws["A1"].font = _font(22, NAVY, True)
-    ws["A1"].alignment = Alignment(horizontal="left", vertical="bottom")
-    ws.row_dimensions[1].height = 38
-
-    ws.merge_cells("A2:H2")
-    ws["A2"] = f"{report_name}  /  自动巡检结果与异常摘要"
-    ws["A2"].font = _font(9.5, MUTED)
-    ws["A2"].alignment = Alignment(horizontal="left", vertical="top")
-    ws.row_dimensions[2].height = 21
-
-    for col in range(1, 9):
-        ws.cell(3, col).fill = _fill(BLUE)
-    ws.row_dimensions[3].height = 4
+    ws["A1"] = title
+    ws["A1"].font = _font(20, TEXT, True)
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 34
+    ws.row_dimensions[2].height = 8
 
     # 基本信息
-    info_items = [
-        ("项目", project_name or "—"),
-        ("巡检人", inspector or "—"),
-        ("巡检时间", date_str or "—"),
-        ("告警阈值", threshold_text),
-    ]
-    info_ranges = [(1, 2), (3, 4), (5, 6), (7, 8)]
-    _style_range(ws, 5, fill=BLUE_SOFT)
-    for (label, value), (start_col, end_col) in zip(info_items, info_ranges):
-        ws.merge_cells(start_row=5, start_column=start_col, end_row=5, end_column=end_col)
-        cell = ws.cell(5, start_col)
-        cell.value = f"{label}  {value}"
-        cell.font = _font(9.5, TEXT, label != "告警阈值")
-        cell.alignment = Alignment(horizontal="left", vertical="center", shrink_to_fit=True)
-    ws.row_dimensions[5].height = 26
+    def info_field(info_row, start_col, end_col, label, value):
+        _style_range(ws, info_row, start_col, end_col)
+        value_col = start_col + (2 if start_col == 1 else 1)
+        if value_col - start_col > 1:
+            ws.merge_cells(start_row=info_row, start_column=start_col, end_row=info_row, end_column=value_col - 1)
+        ws.merge_cells(start_row=info_row, start_column=value_col, end_row=info_row, end_column=end_col)
+        label_cell = ws.cell(info_row, start_col, label)
+        label_cell.font = _font(9.5, MUTED)
+        label_cell.alignment = Alignment(vertical="center", indent=1)
+        value_cell = ws.cell(info_row, value_col, str(value or "未填写"))
+        value_cell.data_type = "s"
+        value_cell.font = _font(10, TEXT)
+        value_cell.alignment = Alignment(vertical="center", wrap_text=True, indent=1)
+        lines = len(str(value or "")) // (65 if end_col - start_col > 3 else 26) + 1
+        ws.row_dimensions[info_row].height = max(ws.row_dimensions[info_row].height or 0, 31, 15 * lines + 12)
 
-    # 四项概览卡片
-    cards = [
-        ("巡检总数", len(rows), BLUE, BLUE_PALE),
-        ("正常", success_count, GREEN, GREEN_PALE),
-        ("告警", warning_count, AMBER, AMBER_PALE),
-        ("失败", fail_count, RED, RED_PALE),
-    ]
-    for index, (label, value, color, background) in enumerate(cards):
-        start_col = index * 2 + 1
-        end_col = start_col + 1
-        for row_number in (7, 8):
-            _style_range(ws, row_number, start_col, end_col, background)
-            ws.merge_cells(
-                start_row=row_number, start_column=start_col,
-                end_row=row_number, end_column=end_col,
-            )
-        ws.cell(7, start_col).value = label
-        ws.cell(7, start_col).font = _font(9.5, color, True)
-        ws.cell(7, start_col).alignment = Alignment(horizontal="center", vertical="center")
-        ws.cell(8, start_col).value = f"{value} 台"
-        ws.cell(8, start_col).font = _font(18, color, True)
-        ws.cell(8, start_col).alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[7].height = 23
-    ws.row_dimensions[8].height = 31
+    info_field(4, 1, 8, "项目名称", project_name)
+    info_field(5, 1, 4, "巡检时间", date_str)
+    info_field(5, 5, 8, "巡检人", inspector)
+    if show_resources:
+        info_field(6, 1, 8, "告警阈值", threshold_text)
+    elif database_summaries:
+        info_field(6, 1, 8, "数据库实例", f"{len(database_summaries)} 个")
+    current_row = 7
+    section_index = 0
+    if show_resources:
+        # 资源统计与明细
+        _style_range(ws, 8)
+        ws.merge_cells("A8:H8")
+        overview = ws["A8"]
+        overview.value = f"巡检 {len(rows)} 台　正常 {success_count} 台　告警 {warning_count} 台　连接失败 {fail_count} 台"
+        overview.font = _font(9.5, MUTED)
+        overview.alignment = Alignment(vertical="center", indent=1)
+        ws.row_dimensions[8].height = 23
 
-    # 服务器巡检明细
-    current_row = 10
-    _section_band(ws, current_row, "01  服务器巡检明细", f"共 {len(rows)} 台")
-    current_row += 1
-
-    headers = [("序号", 1, 1), ("服务器 IP", 2, 2), ("系统运行时间", 3, 3)]
-    metric_columns = []
-    next_col = 4
-    if check_cpu:
-        headers.append(("CPU 使用率", next_col, next_col))
-        metric_columns.append((next_col, "cpu", cpu_threshold))
-        next_col += 1
-    if check_mem:
-        headers.append(("内存使用率", next_col, next_col))
-        metric_columns.append((next_col, "mem", mem_threshold))
-        next_col += 1
-    if check_disk:
-        headers.append(("磁盘使用率", next_col, next_col))
-        metric_columns.append((next_col, "disk", disk_threshold))
-        next_col += 1
-    status_col = next_col
-    headers.append(("巡检状态", status_col, 8))
-    _table_header(ws, current_row, headers)
-    detail_header_row = current_row
-
-    if not status_rows:
+        current_row = 10
+        _section_band(ws, current_row, "01  服务器巡检明细", f"共 {len(rows)} 台")
         current_row += 1
-        _style_range(ws, current_row, fill=WHITE)
-        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=8)
-        ws.cell(current_row, 1).value = "当前没有可展示的巡检数据"
-        ws.cell(current_row, 1).font = _font(10, MUTED)
-        ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[current_row].height = 29
-    else:
-        for index, (row_data, status) in enumerate(status_rows, start=1):
+
+        headers = [("序号", 1, 1), ("服务器 IP", 2, 2), ("系统运行时间", 3, 3)]
+        metric_columns = []
+        next_col = 4
+        if check_cpu:
+            headers.append(("CPU 使用率", next_col, next_col))
+            metric_columns.append((next_col, "cpu", cpu_threshold))
+            next_col += 1
+        if check_mem:
+            headers.append(("内存使用率", next_col, next_col))
+            metric_columns.append((next_col, "mem", mem_threshold))
+            next_col += 1
+        if check_disk:
+            headers.append(("磁盘使用率", next_col, next_col))
+            metric_columns.append((next_col, "disk", disk_threshold))
+            next_col += 1
+        status_col = next_col
+        headers.append(("巡检状态", status_col, 8))
+        _table_header(ws, current_row, headers)
+
+        if not status_rows:
             current_row += 1
-            base_fill = WHITE if index % 2 else BLUE_SOFT
-            _style_range(ws, current_row, fill=base_fill)
-            values = [index, row_data.get("ip", ""), row_data.get("uptime", "未知")]
-            for _, key, _ in metric_columns:
-                values.append(_safe_metric(row_data, key))
-            for col, value in enumerate(values, start=1):
-                cell = ws.cell(current_row, col)
-                cell.value = "—" if value is None else value
-                cell.font = _font(9.5, TEXT, col == 2)
-                cell.alignment = Alignment(
-                    horizontal="left" if col in (2, 3) else "center",
-                    vertical="center", wrap_text=col == 3,
-                )
+            _style_range(ws, current_row)
+            ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=8)
+            ws.cell(current_row, 1).value = "当前没有可展示的巡检数据"
+            ws.cell(current_row, 1).font = _font(10, MUTED)
+            ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
+            ws.row_dimensions[current_row].height = 29
+        else:
+            for index, (row_data, status) in enumerate(status_rows, start=1):
+                current_row += 1
+                _style_range(ws, current_row)
+                values = [index, row_data.get("ip", ""), row_data.get("uptime", "未知")]
+                for _, key, _ in metric_columns:
+                    values.append(_safe_metric(row_data, key))
+                for col, value in enumerate(values, start=1):
+                    cell = ws.cell(current_row, col)
+                    cell.value = "—" if value is None else value
+                    cell.font = _font(9.5, TEXT, col == 2)
+                    cell.alignment = Alignment(
+                        horizontal="left" if col in (2, 3) else "center",
+                        vertical="center", wrap_text=col == 3,
+                    )
 
-            for col, key, threshold in metric_columns:
-                cell = ws.cell(current_row, col)
-                if cell.value != "—":
-                    cell.number_format = '0.0"%"'
-                    if float(cell.value) >= float(threshold):
-                        cell.font = _font(9.5, AMBER, True)
-                        cell.fill = _fill(AMBER_PALE)
+                for col, key, threshold in metric_columns:
+                    cell = ws.cell(current_row, col)
+                    if cell.value != "—":
+                        cell.number_format = '0.0"%"'
+                        if float(cell.value) >= float(threshold):
+                            cell.font = _font(9.5, AMBER, True)
 
-            status_base = "正常" if status == "正常" else ("连接失败" if status == "连接失败" else "告警")
-            color, background = _status_style(status_base)
-            if status_col < 8:
-                ws.merge_cells(
-                    start_row=current_row, start_column=status_col,
-                    end_row=current_row, end_column=8,
-                )
-            status_cell = ws.cell(current_row, status_col)
-            status_cell.value = status
-            status_cell.font = _font(9.5, color, True)
-            status_cell.fill = _fill(background)
-            status_cell.alignment = Alignment(horizontal="center", vertical="center", shrink_to_fit=True)
-            ws.row_dimensions[current_row].height = 25
+                status_base = "正常" if status == "正常" else ("连接失败" if status == "连接失败" else "告警")
+                color = _status_color(status_base)
+                if status_col < 8:
+                    ws.merge_cells(
+                        start_row=current_row, start_column=status_col,
+                        end_row=current_row, end_column=8,
+                    )
+                status_cell = ws.cell(current_row, status_col)
+                status_cell.value = status
+                status_cell.font = _font(9.5, color, True)
+                status_cell.alignment = Alignment(horizontal="center", vertical="center", shrink_to_fit=True)
+                ws.row_dimensions[current_row].height = 25
+
+        section_index += 1
 
     # 网关代理检测
     if proxy_results:
         current_row += 2
         proxy_success_count = sum(1 for result in proxy_results if result.get("success"))
         proxy_fail_count = len(proxy_results) - proxy_success_count
+        section_index += 1
         _section_band(
-            ws, current_row, "02  网关代理检测",
+            ws, current_row, f"{section_index:02d}  网关代理检测",
             f"正常 {proxy_success_count} 台  ·  异常 {proxy_fail_count} 台",
         )
         current_row += 1
@@ -312,8 +299,7 @@ def generate_excel_report(
         ])
         for index, result in enumerate(proxy_results, start=1):
             current_row += 1
-            base_fill = WHITE if index % 2 else BLUE_SOFT
-            _style_range(ws, current_row, fill=base_fill)
+            _style_range(ws, current_row)
             ws.merge_cells(start_row=current_row, start_column=2, end_row=current_row, end_column=3)
             ws.merge_cells(start_row=current_row, start_column=4, end_row=current_row, end_column=5)
             ws.merge_cells(start_row=current_row, start_column=6, end_row=current_row, end_column=8)
@@ -338,56 +324,15 @@ def generate_excel_report(
                     horizontal="left" if col in (2, 6) else "center",
                     vertical="center", wrap_text=col == 6,
                 )
-            color, background = _status_style(proxy_status)
+            color = _status_color(proxy_status)
             ws.cell(current_row, 4).font = _font(9.2, color, True)
-            ws.cell(current_row, 4).fill = _fill(background)
             ws.row_dimensions[current_row].height = 27
-
-    abnormal_lines = build_abnormal_lines(
-        rows, check_cpu=check_cpu, check_mem=check_mem, check_disk=check_disk,
-        proxy_results=proxy_results, cpu_threshold=cpu_threshold,
-        mem_threshold=mem_threshold, disk_threshold=disk_threshold,
-    )
-
-    # 异常问题详情
-    current_row += 2
-    section_number = "03" if proxy_results else "02"
-    _section_band(ws, current_row, f"{section_number}  异常问题详情", f"共 {len(abnormal_lines)} 项")
-    current_row += 1
-    _table_header(ws, current_row, [
-        ("序号", 1, 1), ("影响对象", 2, 3), ("问题描述", 4, 8),
-    ])
-    if abnormal_lines:
-        for index, line in enumerate(abnormal_lines, start=1):
-            current_row += 1
-            target, detail = _split_issue_line(line)
-            _style_range(ws, current_row, fill=RED_PALE)
-            ws.merge_cells(start_row=current_row, start_column=2, end_row=current_row, end_column=3)
-            ws.merge_cells(start_row=current_row, start_column=4, end_row=current_row, end_column=8)
-            ws.cell(current_row, 1).value = index
-            ws.cell(current_row, 2).value = target
-            ws.cell(current_row, 4).value = detail
-            ws.cell(current_row, 1).font = _font(9.2, RED, True)
-            ws.cell(current_row, 2).font = _font(9.2, TEXT, True)
-            ws.cell(current_row, 4).font = _font(9.2, TEXT)
-            ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
-            ws.cell(current_row, 2).alignment = Alignment(horizontal="left", vertical="center")
-            ws.cell(current_row, 4).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-            ws.row_dimensions[current_row].height = 31
-    else:
-        current_row += 1
-        _style_range(ws, current_row, fill=GREEN_PALE)
-        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=8)
-        ws.cell(current_row, 1).value = "✓  本次巡检未发现异常问题"
-        ws.cell(current_row, 1).font = _font(10, GREEN, True)
-        ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[current_row].height = 29
 
     # 磁盘变更记录
     disk_change_lines = build_disk_change_lines(rows, check_disk=check_disk)
     if disk_change_lines:
         current_row += 2
-        section_index = 4 if proxy_results else 3
+        section_index += 1
         _section_band(ws, current_row, f"{section_index:02d}  磁盘变更记录", f"共 {len(disk_change_lines)} 项")
         current_row += 1
         _table_header(ws, current_row, [
@@ -396,13 +341,13 @@ def generate_excel_report(
         for index, line in enumerate(disk_change_lines, start=1):
             current_row += 1
             target, detail = _split_issue_line(line)
-            _style_range(ws, current_row, fill=BLUE_SOFT)
+            _style_range(ws, current_row)
             ws.merge_cells(start_row=current_row, start_column=2, end_row=current_row, end_column=3)
             ws.merge_cells(start_row=current_row, start_column=4, end_row=current_row, end_column=8)
             ws.cell(current_row, 1).value = index
             ws.cell(current_row, 2).value = target
             ws.cell(current_row, 4).value = detail
-            ws.cell(current_row, 1).font = _font(9.2, BLUE, True)
+            ws.cell(current_row, 1).font = _font(9.2, TEXT, True)
             ws.cell(current_row, 2).font = _font(9.2, TEXT, True)
             ws.cell(current_row, 4).font = _font(9.2, TEXT)
             ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
@@ -410,8 +355,107 @@ def generate_excel_report(
             ws.cell(current_row, 4).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
             ws.row_dimensions[current_row].height = 29
 
+    if database_summaries:
+        current_row += 2
+        section_index += 1
+        _section_band(ws, current_row, f"{section_index:02d}  数据库巡检记录")
+        for item in database_summaries:
+            if len(database_summaries) > 1:
+                current_row += 1
+                _section_band(ws, current_row, f"实例 · {item['name']}（{item['engine_label']}）")
+            current_row += 1
+            _table_header(ws, current_row, [("检查项", 1, 3), ("结果", 4, 4), ("说明与证据", 5, 8)])
+            for check in item["checks"]:
+                current_row += 1
+                _style_range(ws, current_row)
+                ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=3)
+                ws.merge_cells(start_row=current_row, start_column=5, end_row=current_row, end_column=8)
+                for column, value in ((1, check["item"]), (4, check["state"]), (5, check["detail"])):
+                    cell = ws.cell(current_row, column, value)
+                    cell.data_type = "s"
+                    cell.font = _font(9.5)
+                    cell.alignment = Alignment(vertical="center", wrap_text=True)
+                color = _status_color(check["state"])
+                ws.cell(current_row, 4).font = _font(9.5, color, True)
+                ws.row_dimensions[current_row].height = min(390, max(23, 14 * (len(check["detail"]) // 38 + 1)))
+
+        current_row += 2
+        section_index += 1
+        _section_band(ws, current_row, f"{section_index:02d}  数据库巡检汇总")
+        current_row += 1
+        _table_header(ws, current_row, [
+            ("数据库实例", 1, 2), ("类型", 3, 3), ("结论", 4, 4),
+            ("正常", 5, 5), ("问题", 6, 6), ("待确认", 7, 7), ("信息", 8, 8),
+        ])
+        for item in database_summaries:
+            current_row += 1
+            _style_range(ws, current_row)
+            ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=2)
+            values = [(1, item["name"]), (3, item["engine_label"]), (4, item["status"])]
+            values.extend(enumerate(item["totals"], start=5))
+            for column, value in values:
+                cell = ws.cell(current_row, column, value)
+                if isinstance(value, str):
+                    cell.data_type = "s"
+                cell.font = _font(9.5, bold=column in {1, 4})
+                cell.alignment = Alignment(horizontal="left" if column == 1 else "center",
+                                           vertical="center", wrap_text=True)
+            color = _status_color(item["status"])
+            ws.cell(current_row, 4).font = _font(9.5, color, True)
+            ws.row_dimensions[current_row].height = 24
+
+    abnormal_lines = build_abnormal_lines(
+        rows, check_cpu=check_cpu, check_mem=check_mem, check_disk=check_disk,
+        proxy_results=proxy_results, cpu_threshold=cpu_threshold,
+        mem_threshold=mem_threshold, disk_threshold=disk_threshold,
+    )
+
+    issues = [(*_split_issue_line(line), "异常") for line in abnormal_lines]
+    issues.extend((target, detail, state) for target, state, detail in database_report_issues(database_summaries))
+
+    # 异常问题详情
+    current_row += 2
+    section_index += 1
+    _section_band(ws, current_row, f"{section_index:02d}  异常问题详情", f"共 {len(issues)} 项")
+    current_row += 1
+    _table_header(ws, current_row, [
+        ("序号", 1, 1), ("影响对象", 2, 3), ("结果", 4, 4), ("问题描述", 5, 8),
+    ])
+    if issues:
+        for index, (target, detail, state) in enumerate(issues, start=1):
+            current_row += 1
+            color = _status_color(state)
+            _style_range(ws, current_row)
+            ws.merge_cells(start_row=current_row, start_column=2, end_row=current_row, end_column=3)
+            ws.merge_cells(start_row=current_row, start_column=5, end_row=current_row, end_column=8)
+            ws.cell(current_row, 1).value = index
+            ws.cell(current_row, 2).value = target
+            ws.cell(current_row, 2).data_type = "s"
+            ws.cell(current_row, 4).value = state
+            ws.cell(current_row, 5).value = detail
+            ws.cell(current_row, 5).data_type = "s"
+            ws.cell(current_row, 1).font = _font(9.2, color, True)
+            ws.cell(current_row, 2).font = _font(9.2, TEXT, True)
+            ws.cell(current_row, 4).font = _font(9.2, color, True)
+            ws.cell(current_row, 5).font = _font(9.2, TEXT)
+            ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(current_row, 2).alignment = Alignment(horizontal="left", vertical="center")
+            ws.cell(current_row, 4).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(current_row, 5).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws.row_dimensions[current_row].height = min(390, max(24, 14 * (len(detail) // 38 + 1)))
+    else:
+        current_row += 1
+        _style_range(ws, current_row)
+        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=8)
+        ws.cell(current_row, 1).value = "本次巡检未发现异常问题"
+        ws.cell(current_row, 1).font = _font(10, TEXT, True)
+        ws.cell(current_row, 1).alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[current_row].height = 29
+
     # 签字区
-    current_row += 3
+    current_row += 2
+    _section_band(ws, current_row, "签字确认")
+    current_row += 1
     for col in range(1, 9):
         ws.cell(current_row, col).font = _font(9.5, MUTED)
         ws.cell(current_row, col).alignment = Alignment(vertical="bottom")
@@ -424,7 +468,7 @@ def generate_excel_report(
     ws.row_dimensions[current_row].height = 31
 
     # 打印与视图设置
-    ws.print_title_rows = f"{detail_header_row}:{detail_header_row}"
+    ws.print_title_rows = "1:1"
     ws.print_area = f"A1:H{current_row}"
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -435,12 +479,54 @@ def generate_excel_report(
     ws.oddFooter.center.text = "第 &P 页 / 共 &N 页"
     ws.oddFooter.center.size = 8
     ws.oddFooter.center.color = MUTED
-    ws.oddFooter.right.text = report_name
+    ws.oddFooter.right.text = title
     ws.oddFooter.right.size = 8
     ws.oddFooter.right.color = MUTED
 
     os.makedirs(REPORT_DIR, exist_ok=True)
-    filename = build_report_filename(task_name or project_name, "xlsx")
+    filename = build_report_filename(task_name or project_name, "xlsx", run_id=report_run_id)
     output_path = os.path.join(REPORT_DIR, filename)
-    wb.save(output_path)
+    try:
+        if database_results:
+            database_sheet = wb.create_sheet("数据库巡检")
+            database_sheet.sheet_view.showGridLines = False
+            database_sheet.append(["数据库实例", "类型", "采集时间", "检查项", "结果", "证据"])
+            for cell in database_sheet[1]:
+                cell.fill = _fill(HEADER_GRAY)
+                cell.font = _font(color=TEXT, bold=True)
+                cell.alignment = Alignment(vertical="center")
+            database_sheet.row_dimensions[1].height = 25
+            for item in database_summaries:
+                for check in item["checks"]:
+                    database_sheet.append([item["name"], item["engine_label"], item["collected_at"],
+                                           check["item"], check["state"], check["detail"]])
+                    for cell in database_sheet[database_sheet.max_row]:
+                        cell.data_type = "s"
+                        cell.font = _font(9.5)
+                        cell.alignment = Alignment(vertical="center", wrap_text=True)
+                        cell.border = _thin_border()
+                    state_cell = database_sheet.cell(database_sheet.max_row, 5)
+                    color = _status_color(check["state"])
+                    state_cell.font = _font(9.5, color, True)
+                    database_sheet.row_dimensions[database_sheet.max_row].height = max(
+                        26, 15 * (len(check["detail"]) // 44 + 1),
+                    )
+            for column, width in zip("ABCDEF", (25, 12, 28, 23, 14, 78)):
+                database_sheet.column_dimensions[column].width = width
+            database_sheet.freeze_panes = "A2"
+            database_sheet.auto_filter.ref = database_sheet.dimensions
+            database_sheet.print_title_rows = "1:1"
+            database_sheet.print_area = database_sheet.dimensions
+            database_sheet.page_setup.orientation = "landscape"
+            database_sheet.page_setup.paperSize = database_sheet.PAPERSIZE_A4
+            database_sheet.page_setup.fitToWidth = 1
+            database_sheet.page_setup.fitToHeight = 0
+            database_sheet.sheet_properties.pageSetUpPr.fitToPage = True
+            database_sheet.page_margins = ws.page_margins
+            database_sheet.oddFooter.center.text = "第 &P 页 / 共 &N 页"
+        wb.save(output_path)
+    except Exception as exc:
+        LOG.error("巡检 Excel 报告写入失败 error_type=%s", type(exc).__name__)
+        raise
+    LOG.info("巡检 Excel 报告已生成 rows=%s", len(rows))
     return output_path

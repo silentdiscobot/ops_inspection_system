@@ -1,0 +1,94 @@
+{% if can_access('/api/database_instances') %}
+<dialog class="db-dialog db-manager-dialog" id="dbManagerDialog" aria-labelledby="dbManagerTitle">
+  <header class="db-dialog-header"><h2 id="dbManagerTitle">管理数据库实例</h2><button class="db-close" type="button" data-dialog-close aria-label="关闭">×</button></header>
+  <div class="db-dialog-body">
+    <div class="db-manager-toolbar">
+      <label class="db-field">搜索实例<input type="search" class="form-control" id="dbSearch" placeholder="名称或地址"></label>
+      <button type="button" class="db-instance-button db-instance-primary" data-db-edit>新增实例</button>
+    </div>
+    <p id="dbManagerStatus" role="status"></p>
+    <div class="table-responsive">
+      <table class="table db-table">
+        <thead><tr><th>实例</th><th>连接地址</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="dbManagerRows"></tbody>
+      </table>
+    </div>
+  </div>
+  <footer class="db-dialog-footer"><button type="button" class="db-instance-button db-instance-secondary" data-dialog-close>完成</button></footer>
+</dialog>
+<dialog class="db-dialog" id="dbAssetDialog" aria-labelledby="dbAssetTitle">
+  <header class="db-dialog-header"><h2 id="dbAssetTitle">新增实例</h2><button class="db-close" type="button" data-dialog-close aria-label="关闭">×</button></header>
+  <form id="databaseAssetForm" class="db-asset-form">
+    <input type="hidden" name="id">
+    <div class="db-dialog-body">
+      <section class="db-asset-section" aria-labelledby="dbConnectionHeading">
+        <h3 id="dbConnectionHeading">连接信息</h3>
+        <div class="db-fields db-connection-fields">
+          <label class="db-field">实例名称<input class="form-control" name="name" maxlength="100" required></label>
+          <label class="db-field">数据库类型<select class="form-select" name="engine"><option value="mysql">MySQL</option><option value="dm">达梦 DM8</option></select></label>
+          <label class="db-field">数据库地址<input class="form-control" name="host" placeholder="主机名或 IP 地址" required></label>
+          <label class="db-field">端口<input class="form-control" name="port" type="number" min="1" max="65535"></label>
+          <label class="db-field">巡检账号<input class="form-control" name="username" autocomplete="off"></label>
+          <label class="db-field">密码<input class="form-control" type="password" name="password" autocomplete="new-password"></label>
+        </div>
+        <label class="db-inline-check" data-db-create-state><input name="enabled" type="checkbox"> 创建后启用</label>
+      </section>
+
+      <section class="db-asset-section" aria-labelledby="dbBackupHeading">
+        <h3 id="dbBackupHeading">备份配置 <span class="db-optional">可选</span></h3>
+        <label class="db-field">备份存储服务器
+          <select class="form-select" name="backup_server_id">
+            <option value="">未配置</option>
+            {% for server in servers %}<option value="{{ server.id }}">{{ server.name or server.ip }}</option>{% endfor %}
+          </select>
+        </label>
+        <div class="db-fields db-backup-fields" data-db-backup hidden>
+          <label class="db-field">备份绝对目录<input class="form-control" name="backup_dir" placeholder="/data/backups"></label>
+          <label class="db-field">备份时限（小时）<input class="form-control" name="max_age" type="number" min="0.1" max="8760" step="any" value="26" required></label>
+          <label class="db-field">核对方式
+            <select class="form-select" id="dbBackupMode">
+              <option value="files">匹配备份文件</option>
+              <option value="manifest">读取备份清单</option>
+            </select>
+          </label>
+          <label class="db-field" data-db-pattern>文件匹配规则<input class="form-control" name="pattern" placeholder="mysql_*.sql.gz"></label>
+          <label class="db-field" data-db-manifest>清单文件名<input class="form-control" name="manifest" placeholder="latest.json"></label>
+          <label class="db-field" data-db-manifest>清单实例标识<input class="form-control" name="backup_identity"></label>
+        </div>
+      </section>
+
+      <details class="db-asset-section" id="dbAdvanced">
+        <summary>告警阈值与连接选项</summary>
+        <div class="db-fields db-advanced-fields">
+          <label class="db-field">连接占用预警（%）<input class="form-control" name="warning" type="number" min="1" max="99" step="any" value="80" required></label>
+          <label class="db-field">连接占用严重（%）<input class="form-control" name="critical" type="number" min="1" max="100" step="any" value="90" required></label>
+        </div>
+        <div class="db-inline-options">
+          <label class="db-inline-check" data-mysql-option><input name="replica" type="checkbox"> MySQL 副本</label>
+          <label class="db-inline-check" data-mysql-option><input name="mysql_tls" type="checkbox"> 验证 MySQL TLS</label>
+        </div>
+        <div class="db-advanced-fields" data-mysql-tls-fields>
+          <label class="db-field">实例 CA 证书（PEM）
+            <textarea class="form-control" name="mysql_tls_ca" rows="4" maxlength="65536" spellcheck="false"
+                      placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+          </label>
+          <label class="db-inline-check db-advanced-fields">
+            <input name="mysql_tls_ca_only" type="checkbox"> 仅校验实例专用 CA
+          </label>
+          <small class="text-muted">仅在 MySQL 使用自动生成的证书、证书缺少可匹配的主机名时启用，并填写从数据库管理员处取得的专用 CA。</small>
+        </div>
+      </details>
+    </div>
+    <footer class="db-dialog-footer">
+      <span id="databaseAssetMessage" class="db-error" role="alert"></span>
+      <button type="button" class="db-instance-button db-instance-secondary" data-dialog-close>取消</button>
+      <button type="submit" class="db-instance-button db-instance-primary">保存实例</button>
+    </footer>
+  </form>
+</dialog>
+<dialog class="db-dialog db-dialog-small" id="dbActionDialog" aria-labelledby="dbActionTitle">
+  <header class="db-dialog-header"><h2 id="dbActionTitle"></h2><button type="button" class="db-close" data-dialog-close aria-label="关闭">×</button></header>
+  <div class="db-dialog-body"><p id="dbActionText" role="status"></p></div>
+  <footer class="db-dialog-footer"><button type="button" class="db-instance-button db-instance-secondary" data-dialog-close id="dbActionCancel">关闭</button><button type="button" class="db-instance-button db-instance-primary" id="dbActionConfirm" hidden>确认</button></footer>
+</dialog>
+{% endif %}

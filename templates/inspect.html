@@ -132,6 +132,8 @@
       </div>
     </div>
     
+    {% set db_prefix = "database" %}
+    {% include "_database_inspection_options.html" %}
     <div class="inspect-section">
       <div class="inspect-section-title">
         <span class="inspect-section-icon">🔌</span>
@@ -238,4 +240,5 @@
     </div>
   </div>
 </div>
+{% include "_database_instance_dialogs.html" %}
 {% endblock %}
